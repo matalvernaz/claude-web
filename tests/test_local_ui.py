@@ -1109,6 +1109,46 @@ def test_saved_claude_pick_follows_the_cli_list(ui, saved, expected, advisor):
         assert page.evaluate("localStorage.getItem('claude-web.advisor')") == advisor
 
 
+@pytest.mark.parametrize("saved, running", [("", True), ("1", False)])
+def test_a_reopened_running_chat_shows_its_own_advisor(ui, saved, running):
+    """The box shows what the chat's CLI really has, not the saved choice.
+
+    Reopened from the list, a chat running with the advisor used to show the
+    saved choice for new chats instead: unticked while the advisor ran.
+    """
+    page, state = ui
+    model = {"key": "claude-test", "label": "Claude", "efforts": ["low", "high"],
+             "advisor_ok": True}
+    state["claude_models"] = [model]
+    state["providers"]["providers"][0].update(
+        models=[model], capabilities={**CLOUD_CAPS, "advisor": True},
+    )
+    state["session"] = {
+        "provider": "claude", "model": "claude-test",
+        "messages": [{"role": "user", "text": "Fix the build"}],
+        "live_run": {"run_id": "run-1", "active": True, "between_turns": True,
+                     "next_idx": 3, "advisor": running},
+    }
+    page.add_init_script(
+        "localStorage.setItem('claude-web.provider', 'claude');"
+        f"localStorage.setItem('claude-web.advisor', {json.dumps(saved)});"
+    )
+    page.goto("http://local-ui.test/?session=saved")
+    playwright.expect(page.locator("#advisor-toggle-label")).to_be_visible()
+    box = page.locator("#advisor-toggle")
+    if running:
+        playwright.expect(box).to_be_checked()
+    else:
+        playwright.expect(box).not_to_be_checked()
+    # Showing the chat's state must not rewrite the choice for new chats.
+    assert page.evaluate("localStorage.getItem('claude-web.advisor')") == saved
+    page.locator("#new-chat").click()
+    if saved == "1":
+        playwright.expect(box).to_be_checked()
+    else:
+        playwright.expect(box).not_to_be_checked()
+
+
 def test_context_meter_takes_the_window_from_the_turn(ui):
     # Nothing in the picker knows a window until a turn reports one; the
     # result carries it by model id and the meter must use it straight away.
@@ -2242,7 +2282,7 @@ def test_cancelling_rejected_codex_queue_head_resumes_the_next_input(ui, active_
     state['codex_selection_error'] = False
     state['send_ok'] = True
     if active_when_cancelled:
-        page.evaluate('window.emitRejectedRunEvent({type: "auto_fire", events: []})')
+        page.evaluate('window.emitRejectedRunEvent({type: "unprompted_turn", title: "Claude carried on by itself", text: "", events: []})')
         playwright.expect(page.locator('#stop')).to_be_visible()
     cancel = page.get_by_role('button', name='Cancel queued message: First queued Fast message', exact=True)
     if active_when_cancelled:
@@ -2401,8 +2441,8 @@ def test_codex_validation_error_does_not_override_a_new_server_turn(ui):
     page.locator('#prompt').fill('Unavailable queued selection')
     with page.expect_request('**/api/chat/send/codex-rejected'):
         page.locator('#send').click()
-    page.evaluate('window.emitRejectedRunEvent({type: "auto_fire", events: []})')
-    playwright.expect(page.locator('#transcript')).to_contain_text('Auto-injected')
+    page.evaluate('window.emitRejectedRunEvent({type: "unprompted_turn", title: "Claude carried on by itself", text: "", events: []})')
+    playwright.expect(page.locator('#transcript')).to_contain_text('Claude carried on by itself')
     assert len(state['held_sends']) == 1
     state['held_sends'][0].fulfill(status=400, json={'ok': False, 'error': 'codex_selection_unavailable', 'detail': 'Fast disappeared.'})
     playwright.expect(page.locator('#queue-area')).to_contain_text('Fast disappeared.')

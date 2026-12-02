@@ -2291,6 +2291,11 @@ def _call_anthropic_sdk_with_tools(
         # gate are the source of truth. Capping it here would silently
         # hide tools the user has explicitly allowed in their settings.
         "setting_sources": ["user", "project", "local"],
+        # ...except the advisor. The user settings file can carry a saved
+        # advisorModel (the CLI's /advisor writes one), which would give every
+        # panellist an advisor nobody asked for, billed to its account. An
+        # empty value in the flag layer outranks the saved one and means none.
+        "settings": json.dumps({"advisorModel": ""}),
         "skills": "all",
         "model": model,
         "max_turns": tool_use_context.max_turns,

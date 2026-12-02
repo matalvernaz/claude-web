@@ -279,6 +279,17 @@ def test_sdk_tools_keeps_api_key_on_forced_api_transport(tmp_path, monkeypatch):
     assert "env" not in opts
 
 
+def test_sdk_tools_panellist_never_inherits_a_saved_advisor(tmp_path, monkeypatch):
+    """The shared settings.json can carry the advisor the CLI's /advisor last
+    saved (it held Fable on 2026-12-02). A panellist reads that file, so
+    without an explicit "none" each seat consulted Fable on its account."""
+    import json as _json
+    _config_dir(tmp_path, monkeypatch)
+    opts = _sdk_tools_turn(monkeypatch, tmp_path, "auto")
+    assert _json.loads(opts["settings"]) == {"advisorModel": ""}
+    assert "user" in opts["setting_sources"]
+
+
 # ─── the Claude sign-in a CLI child runs on ──────────────────────────────
 
 def _config_dir(tmp_path, monkeypatch, token="sk-ant-oat01-home"):

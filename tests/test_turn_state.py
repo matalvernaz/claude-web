@@ -225,3 +225,90 @@ def test_subagent_message_records_no_checkpoint(run) -> None:
     for msg in _subagent_messages():
         app_module._apply_turn_state(run, msg, _translate(msg, run))
     assert not run.checkpoints
+
+
+# ─── turns the CLI starts by itself ─────────────────────────────────────────
+# The CLI wakes the model on its own when a background job finishes or a
+# scheduled wake-up fires. Nothing claude-web sends starts those turns, so the
+# driver has to recognise one from what the CLI streams while it is idle.
+
+def _init():
+    from claude_agent_sdk.types import SystemMessage
+    return SystemMessage(subtype="init", data={"session_id": "test-session"})
+
+
+def test_init_opens_a_turn_the_cli_started() -> None:
+    assert app_module._opens_unprompted_turn(_init()) is True
+
+
+def test_the_main_models_output_opens_a_turn() -> None:
+    from claude_agent_sdk.types import StreamEvent
+    assert app_module._opens_unprompted_turn(AssistantMessage(
+        content=[TextBlock(text="Back.")], model="opus",
+    )) is True
+    assert app_module._opens_unprompted_turn(StreamEvent(
+        uuid="s1", session_id="test-session", event={"type": "message_start"},
+    )) is True
+
+
+def test_what_arrives_between_turns_without_a_turn_does_not_open_one() -> None:
+    from claude_agent_sdk.types import SystemMessage, TaskNotificationMessage
+    # A finished background job's own notice comes before the turn it causes.
+    notice = TaskNotificationMessage(
+        subtype="task_notification", data={}, task_id="t1", status="completed",
+        output_file="/tmp/t1.output", summary="done", uuid="n1",
+        session_id="test-session", tool_use_id="toolu_1",
+    )
+    assert app_module._opens_unprompted_turn(notice) is False
+    assert app_module._opens_unprompted_turn(
+        SystemMessage(subtype="status", data={}),
+    ) is False
+    # Echoes of an interrupt or a local command, and the turn's own result.
+    assert app_module._opens_unprompted_turn(_marker_echo()) is False
+    assert app_module._opens_unprompted_turn(_result()) is False
+    # A background subagent keeps talking after the main turn's result; that
+    # is the old turn's work, not a new one.
+    for msg in _subagent_messages():
+        assert app_module._opens_unprompted_turn(msg) is False
+
+
+def test_the_result_re_arms_the_announcement(run) -> None:
+    run.between_turns = False
+    run.unprompted_turn_announced = True
+    app_module._apply_turn_state(run, _result(), [])
+    assert run.unprompted_turn_announced is False
+
+
+def test_the_announcement_takes_the_finished_jobs_with_it(run) -> None:
+    events: list[dict] = []
+    run.emit = events.append
+    run.pending_notifications = [
+        {"task_id": "t1", "description": None, "status": "completed",
+         "summary": 'Background command "make test" completed (exit code 0)'},
+        {"task_id": "t2", "description": None, "status": "failed",
+         "summary": "Monitor   stopped:\n target gone."},
+    ]
+
+    app_module._announce_unprompted_turn(run)
+
+    assert run.unprompted_turn_announced is True
+    assert run.pending_notifications == []
+    assert len(events) == 1
+    event = events[0]
+    assert event["type"] == "unprompted_turn"
+    assert event["title"] == "Claude carried on by itself"
+    assert event["text"] == (
+        'Background command "make test" completed (exit code 0). '
+        "Monitor stopped: target gone."
+    )
+    assert [e["task_id"] for e in event["events"]] == ["t1", "t2"]
+
+
+def test_an_announcement_with_nothing_buffered_still_says_why(run) -> None:
+    events: list[dict] = []
+    run.emit = events.append
+    app_module._announce_unprompted_turn(run)
+    assert events[0]["text"] == (
+        "A background job or a scheduled wake-up started this turn, not a message."
+    )
+    assert events[0]["events"] == []

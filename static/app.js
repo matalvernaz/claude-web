@@ -377,8 +377,8 @@
   // --- Event sounds ----------------------------------------------------
   // Distinct earcons so the run state is audible without reading the
   // transcript: a turn finished, a tool needs approval, an error landed, a
-  // background task settled, the model auto-fired, auto-followups paused, a
-  // permission prompt expired. Each event has its own tone shape so it's
+  // background task settled, Claude carried on by itself, a permission
+  // prompt expired. Each event has its own tone shape so it's
   // identifiable without looking. Tones are synthesised with the Web Audio
   // API (no asset files → nothing to ship in the frozen bundle, and the
   // `default-src 'self'` CSP needs no exception).
@@ -510,7 +510,7 @@
   const CUE_BURST_MS = 250;
   const CUE_URGENCY = {
     tool: 1, task_done: 2, task_error: 3, autofire: 4, done: 5,
-    timeout: 6, error: 7, attention: 8, permission: 9,
+    timeout: 6, error: 7, permission: 8,
   };
   let lastCueName = null;
   let lastCueAt = -Infinity;
@@ -585,16 +585,10 @@
       tone(ctx, 740, t, 0.12, "triangle", 0.22);
       tone(ctx, 880, t + 0.16, 0.12, "triangle", 0.22);
       tone(ctx, 1175, t + 0.32, 0.24, "triangle", 0.22);
-    } else if (name === "attention") {
-      // Auto-followups paused / you must act — harsh sawtooth alternating
-      // high-low-high. Different timbre AND contour from the permission climb
-      // so "blocked, act now" never sounds like "approve this".
-      tone(ctx, 880, t, 0.12, "sawtooth", 0.17);
-      tone(ctx, 587, t + 0.17, 0.12, "sawtooth", 0.17);
-      tone(ctx, 880, t + 0.34, 0.18, "sawtooth", 0.17);
     } else if (name === "autofire") {
-      // Model is auto-firing a follow-up on its own — three fast equal-pitch
-      // square staccato blips, a deliberately "robotic" pulse.
+      // Claude started a turn on its own (a background job finished or a
+      // scheduled wake-up fired) — three fast equal-pitch square staccato
+      // blips, a deliberately "robotic" pulse.
       tone(ctx, 600, t, 0.06, "square", 0.14);
       tone(ctx, 600, t + 0.1, 0.06, "square", 0.14);
       tone(ctx, 600, t + 0.2, 0.08, "square", 0.14);
@@ -1264,12 +1258,25 @@
       fd.append("advisor", on ? "1" : "");
       try {
         const r = await fetch("/api/chat/advisor", { method: "POST", body: fd });
-        if (!r.ok) throw new Error((await r.text()) || `HTTP ${r.status}`);
+        if (r.status === 404) {
+          // This chat's CLI has closed (idle) or never started here. Its next
+          // message starts one, and that spawn reads the checkbox, so the
+          // choice stands. This used to read as a failure and flip back.
+          announce(on
+            ? "Advisor on. It will be attached when this chat continues."
+            : "Advisor off.");
+          return;
+        }
+        if (!r.ok) {
+          let detail = "";
+          try { detail = (await r.json()).detail || ""; } catch (_) { /* non-JSON body */ }
+          throw new Error(detail || `HTTP ${r.status}`);
+        }
       } catch (e) {
         // Put the control back where the CLI actually is, or it would claim a
-        // state no turn will honour.
+        // state no turn will honour. The saved choice for new chats stays
+        // what the user picked: a refusal here is about this chat only.
         advisorToggle.checked = !on;
-        safeSet(localStorage, ADVISOR_KEY, advisorToggle.checked ? "1" : "");
         announce("Could not change the advisor. " + e.message);
       }
     });
@@ -2684,8 +2691,8 @@
     // the old setInterval handle — the timer keeps firing forever and a
     // later stopGerunds() only clears the most recent one. Reproduces from
     // sendInExistingRun → 404 fallback into sendOne (both call startGerunds),
-    // and from any path where an auto_fire event lands before the previous
-    // turn's result was cleanly processed. Symptom: spinner cycles verbs
+    // and from any path where an unprompted_turn event lands before the
+    // previous turn's result was cleanly processed. Symptom: spinner cycles verbs
     // perpetually between turns until page reload.
     if (gerundTimer) { clearInterval(gerundTimer); gerundTimer = null; }
     if (gerundSpeakTimer) { clearInterval(gerundSpeakTimer); gerundSpeakTimer = null; }
@@ -2791,6 +2798,9 @@
     setStatus("");
     resetPanelWaiting();
     syncPanelControl();
+    // The checkbox may still show the chat being left (its account refused
+    // the advisor, say). A new chat starts from the saved choice.
+    syncAdvisorControl();
     // Drop the per-run dedup state so a long-lived tab doesn't accumulate
     // a Map entry per chat. Run ids are random UUIDs, so once a chat is
     // closed the entry is just dead weight.
@@ -2842,10 +2852,10 @@
   }
 
   function setStreaming(on, { optimistic = false } = {}) {
-    // "on" means: a turn is currently in progress (between submit/auto-fire
-    // and the next ResultMessage). The SSE may stay open across multiple
-    // turns; this state toggles back and forth as result/auto_fire events
-    // arrive.
+    // "on" means: a turn is currently in progress (between a submit, or a
+    // turn the CLI started itself, and the next ResultMessage). The SSE may
+    // stay open across multiple turns; this state toggles back and forth as
+    // result/unprompted_turn events arrive.
     if (!optimistic) {
       confirmedStreaming = on;
       confirmedStreamingVersion++;
@@ -3832,11 +3842,12 @@
       restoreCodexSelection(info);
     }
     if (info.project) sessionProject = info.project;
-    // The run is the authority on the advisor, not this tab's localStorage:
-    // the run may have been spawned elsewhere, or toggled from another tab.
+    // The run is the authority on its own advisor, not this tab's
+    // localStorage: it may have been spawned elsewhere, toggled from another
+    // tab, or refused by its account. Show it, but leave the saved choice for
+    // new chats alone; only the user's own toggle writes that.
     if (advisorToggle && typeof info.advisor === "boolean") {
       advisorToggle.checked = info.advisor;
-      safeSet(localStorage, ADVISOR_KEY, info.advisor ? "1" : "");
     }
     if (info.panel && typeof info.panel.enabled === "boolean") {
       syncPanelControl(info.panel.enabled);
@@ -3884,7 +3895,8 @@
     // contract attachLiveRun uses) instead of assuming mid-turn. An idle or
     // finished run resumes without a phantom spinner; a mid-turn run shows
     // one immediately, and the replayed events keep it truthful from there
-    // (user_prompt/auto_fire flip it on, result/error/_done flip it off).
+    // (user_prompt/unprompted_turn flip it on, result/error/_done flip it
+    // off).
     // between_turns may be absent while an older server is still running —
     // fall back to the old assumption (streaming) for an active run then.
     const midTurn = !!(info.active
@@ -3980,6 +3992,11 @@
     if (midTurn) {
       startGerunds();
       announce("Reconnecting to the response in progress.");
+    }
+    // Show the advisor this chat's CLI actually has, as tryResume does; the
+    // saved choice for new chats stays as it is.
+    if (advisorToggle && typeof info.advisor === "boolean") {
+      advisorToggle.checked = info.advisor;
     }
     // Surface any prompt that was already open when we attached — otherwise a
     // fresh page sits on a spinner while the tool call silently times out.
@@ -4149,8 +4166,8 @@
       // The server confirmed this queued message reached the CLI — clear its
       // chip; it's no longer recallable.
       if (obj.queue_id) clearQueueEntryById(obj.queue_id);
-      // A user message reaching the CLI starts a turn — mirror auto_fire so
-      // the streaming state tracks the event stream. This matters on replay:
+      // A user message reaching the CLI starts a turn — mirror
+      // unprompted_turn so the streaming state tracks the event stream. This matters on replay:
       // a full re-play of a multi-turn run used to end on the LAST result's
       // setStreaming(false) even while a live turn was still mid-flight,
       // which killed the spinner, the stall watchdog, and the premature-EOF
@@ -4482,9 +4499,8 @@
       announce(obj.message || `Model switched to ${obj.label || "default"} for the rest of this conversation.`);
       markVisibleActivity();
     } else if (obj.type === "advisor_changed") {
-      // Server queued the CLI's own /advisor command. Align the checkbox and
-      // say what changed; the CLI's one-line reply lands in the transcript
-      // right after, so this announcement is the fast signal, not the record.
+      // The live CLI took the switch (this tab or another). Align the
+      // checkbox and say what changed; nothing else lands in the transcript.
       if (advisorToggle) advisorToggle.checked = !!obj.advisor;
       announce(obj.advisor
         ? "Advisor on. Claude can consult it from your next message."
@@ -4507,9 +4523,11 @@
       markVisibleActivity();
     } else if (obj.type === "advisor_disabled") {
       // The spawn refused the advisor (usage-credit consent). Clear the
-      // checkbox so it matches the CLI actually running this chat.
+      // checkbox so it matches the CLI actually running this chat, but keep
+      // the saved choice: it was this account's refusal, not the user's, and
+      // clearing it turned the advisor off for every later chat on every
+      // account, including the ones that have Fable. New chat restores it.
       if (advisorToggle) advisorToggle.checked = false;
-      safeSet(localStorage, ADVISOR_KEY, "");
       // The CLI refused to start with the selected advisor (no usage-credit
       // consent on this account) and the server respawned without it. The turn
       // is running, so this is a notice, not an error — but it has to be spoken:
@@ -4643,39 +4661,6 @@
       renderTaskEvent("notification", obj);
     } else if (obj.type === "subagent_text") {
       renderSubagentText(obj);
-    } else if (obj.type === "auto_fire_capped") {
-      // Server reached MAX_CONSECUTIVE_AUTO_FIRES and dropped the latest
-      // batch of background-task notifications instead of auto-firing
-      // another synth turn. Without this handler the server's "we stopped
-      // pinging Claude" signal was invisible — the user just noticed
-      // background events arriving in the transcript and Claude going
-      // quiet. Render an info block so the cause is obvious and treat the
-      // run as paused-awaiting-user so the composer is hot again.
-      ctx.currentAssistantBody = null;
-      const dropped = Array.isArray(obj.events) ? obj.events : [];
-      const limit = typeof obj.limit === "number" ? obj.limit : null;
-      const article = document.createElement("article");
-      article.className = "msg info auto-fire-capped";
-      const role = document.createElement("h3");
-      role.className = "role";
-      role.textContent = "Auto-followups paused";
-      const body = document.createElement("p");
-      body.className = "info-body";
-      const limitText = limit !== null ? ` (cap: ${limit})` : "";
-      const droppedText = dropped.length
-        ? ` ${dropped.length} background notification${dropped.length === 1 ? "" : "s"} were not auto-sent to Claude.`
-        : "";
-      body.textContent =
-        `Hit the consecutive auto-followup limit${limitText}.${droppedText} ` +
-        "Send a message to continue.";
-      article.appendChild(role);
-      article.appendChild(body);
-      transcript.appendChild(article);
-      maybeAutoScroll();
-      stopGerunds();
-      setStreaming(false);
-      announce("Auto-followups paused — send a message to continue.");
-      playCue("attention");
     } else if (obj.type === "panel_round") {
       // A review round started (panel.py). Claude has ended its turn, so the
       // "done" cue already played: the status line keeps saying who's still
@@ -4745,37 +4730,20 @@
       maybeAutoScroll();
     } else if (obj.type === "panel_changed") {
       syncPanelControl(!!obj.enabled);
-    } else if (obj.type === "auto_fire") {
-      // Server is auto-firing a follow-up turn driven by a buffered
-      // task notification. Render an info block so the user knows the
-      // upcoming Claude reply is *not* responding to something they typed,
-      // then flip the spinner back on.
+    } else if (obj.type === "unprompted_turn") {
+      // The CLI started a turn on its own between messages: a background job
+      // finished or a scheduled wake-up fired. Nothing the user typed caused
+      // it, so say so, then show the chat as busy until its result arrives.
+      // A reopened chat shows the same heading from the transcript's notice
+      // row, so a reload reads the same as watching it live.
       ctx.currentAssistantBody = null;
-      const events = Array.isArray(obj.events) ? obj.events : [];
-      const summary = events.length
-        ? events.map((e) => {
-            const bits = [];
-            if (e.kind) bits.push(e.kind);
-            if (e.task_id) bits.push("task " + e.task_id);
-            if (e.status) bits.push(e.status);
-            return bits.join(" · ") || "background event";
-          }).join("; ")
-        : "background events";
-      const article = document.createElement("article");
-      article.className = "msg info auto-fire";
-      const role = document.createElement("h3");
-      role.className = "role";
-      role.textContent = "Auto-injected";
-      const body = document.createElement("p");
-      body.className = "info-body";
-      body.textContent = `Background tools settled — auto-firing a follow-up turn (${summary}).`;
-      article.appendChild(role);
-      article.appendChild(body);
-      transcript.appendChild(article);
+      const title = obj.title || "Claude carried on by itself";
+      const text = obj.text || "";
+      appendNotice(title, text);
       maybeAutoScroll();
       setStreaming(true);
       startGerunds();
-      announce("Auto-responding to background events.");
+      announce(text ? title + ". " + text : title + ".");
       playCue("autofire");
     } else if (obj.type === "result") {
       retryNoticed = false;
@@ -4797,8 +4765,8 @@
       // bubble we just closed.
       ctx.currentAssistantBody = null;
       // Treat each result as the end of THIS turn even if the SSE stays
-      // open for an auto-fire chain. Spinner stops; user can send a new
-      // message; if an auto_fire event arrives next we'll flip it back.
+      // open afterwards. Spinner stops; user can send a new message; if the
+      // CLI starts a turn itself, unprompted_turn flips it back.
       // Clear the sticky in_progress todo label too — without this, a turn
       // that ended mid-todo (rare but possible) would carry the stale
       // activeForm into the next turn's spinner.
