@@ -143,7 +143,7 @@ checkbox off on every account entitled to Fable). The rules now:
   `""` means no advisor; checked on CLI 2.1.334 at spawn and on resume after a
   mid-chat change. An advisor-on chat passes `--advisor fable`, which wins over
   that layer. Roundtable panellists spawn with the same off settings.
-- `POST /api/chat/{run_id}/advisor` changes a live chat with the CLI's
+- `POST /api/chat/advisor` changes a live chat with the CLI's
   `apply_flag_settings` control request (`_apply_cli_flag_settings`, under
   `client_write_lock`; the SDK has no public verb for it, so it goes through
   `client._query._send_control_request`). It works on an idle CLI and touches
@@ -159,8 +159,27 @@ checkbox off on every account entitled to Fable). The rules now:
   checkbox but leaves the saved preference alone, so the next new chat starts
   with the advisor on again. Loading a chat shows its state without saving it
   as the preference either.
+- An account switch starts the box from the saved preference again, as a new
+  chat does (the account picker's handler calls `syncAdvisorControl`). The
+  user's own toggles write the preference, so the box only differs from it
+  after a refusal or on a chat that came with its own state; an advisor a
+  Fable-less account dropped comes back on an account with Fable. A change is
+  spoken with the switch announcement ("Advisor on." / "Advisor off.").
+- The box is what the next message gets. After a switch that message usually
+  respawns the chat on the new account (`/api/chat/send` 409s
+  `account_changed`) and the spawn reads the box. For the chat that stays on
+  its CLI after all (switched back before sending, or the ranker kept it
+  there), every Claude follow-up carries `advisor` and
+  `_match_advisor_to_checkbox` gives the CLI that state before the message
+  goes in; an account with a recorded Fable refusal turns the box off with a
+  notice instead, and a send never fails over it.
+- A toggle between a switch and the next message would reach the old
+  account's CLI, which may refuse what the new account allows. The page sends
+  the picker's `account_slot`; when the next message will respawn the chat
+  (`_next_message_respawns`, the question `/api/chat/send` asks),
+  `/api/chat/advisor` leaves the old CLI alone and answers `deferred`.
 
-Tests: `tests/test_advisor.py`.
+Tests: `tests/test_advisor.py`; the page side in `tests/test_local_ui.py`.
 
 ### Turns the CLI starts by itself
 
