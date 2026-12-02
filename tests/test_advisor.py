@@ -301,3 +301,278 @@ def test_advisor_disabled_notice_is_rendered_and_spoken() -> None:
 
     assert 'className = "msg info"' in block
     assert "announce(advisorNote)" in block
+
+
+# ─── the advisor is named at spawn, never left to the saved default ─────────
+# The CLI falls back to the advisorModel saved in settings.json, and every
+# account home links the one shared file, which held Fable on 2026-12-02. So a
+# chat with the checkbox off got the advisor anyway on every account with
+# Fable. The fix spells "none" out in the CLI's flag-settings layer.
+
+async def _spawn_options(monkeypatch, tmp_path, advisor: str):
+    """Start a chat through api_chat and return the options the CLI got."""
+    import contextlib
+
+    from starlette.datastructures import FormData
+    from starlette.requests import Request
+
+    monkeypatch.setattr(app_module, "_STATE_DB", None)
+    monkeypatch.setattr(app_module, "STATE_DB_PATH", tmp_path / "state.db")
+    monkeypatch.setattr(app_module, "ACTIVE_RUNS", {})
+    monkeypatch.setattr(app_module, "ACTIVE_RUNS_BY_SESSION", {})
+    monkeypatch.setattr(app_module, "_notify_turn_complete", lambda run: None)
+    monkeypatch.setattr(app_module.setup_flow, "is_configured", lambda *a, **k: True)
+    captured: dict = {}
+    spawned = asyncio.Event()
+
+    @contextlib.asynccontextmanager
+    async def sdk_client(options, run, stderr):
+        captured["options"] = options
+        captured["run"] = run
+        spawned.set()
+        await asyncio.Event().wait()
+        yield None
+
+    monkeypatch.setattr(app_module, "_sdk_client", sdk_client)
+    request = Request(
+        {"type": "http", "method": "POST", "path": "/api/chat",
+         "headers": [], "scheme": "http", "server": ("testserver", 80)},
+    )
+    request._form = FormData()
+    await app_module.api_chat(
+        request=request, message="Hello", session_id="", project="",
+        model="opus", effort="low", permission_mode="default", fork=False,
+        personality_id=None, account_slot="", queue_id="", provider="claude",
+        advisor=advisor, panel_review="", user={"sub": "anonymous"},
+    )
+    await asyncio.wait_for(spawned.wait(), 3)
+    captured["run"].task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await captured["run"].task
+    if app_module._STATE_DB is not None:
+        app_module._STATE_DB.close()
+    return captured["options"]
+
+
+async def test_a_chat_with_the_advisor_off_tells_the_cli_none(monkeypatch, tmp_path):
+    import json
+
+    options = await _spawn_options(monkeypatch, tmp_path, advisor="")
+
+    assert "advisor" not in (options.extra_args or {})
+    assert options.settings is not None, "silence hands the CLI the saved default"
+    assert json.loads(options.settings) == {"advisorModel": ""}
+
+
+async def test_a_chat_with_the_advisor_on_names_it(monkeypatch, tmp_path):
+    options = await _spawn_options(monkeypatch, tmp_path, advisor="1")
+
+    assert options.extra_args["advisor"] == app_module.ADVISOR_MODEL
+    # --advisor already wins over the flag layer; an "off" there would only
+    # muddy what the chat asked for.
+    assert options.settings is None
+
+
+async def test_a_consent_respawn_turns_the_advisor_off_outright(monkeypatch) -> None:
+    import json
+
+    # Dropping --advisor alone would hand the choice back to the saved
+    # default, which is the advisor the account just refused.
+    _spawn_recorder(monkeypatch, fail_attempts=1)
+    options = app_module.ClaudeAgentOptions(
+        extra_args={"advisor": "fable"},
+    )
+    run, _ = _spawn_run()
+
+    async with app_module._sdk_client(options, run, [_consent_stderr("Fable 5.1")]):
+        pass
+
+    assert options.settings is not None, "silence hands the CLI the saved default"
+    assert json.loads(options.settings) == {"advisorModel": ""}
+
+
+def test_the_disabled_notice_leaves_the_saved_preference_alone() -> None:
+    # One account refusing Fable must not switch the advisor off for every
+    # later chat: the next new chat should go to an account that has Fable.
+    source = (Path(__file__).parents[1] / "static" / "app.js").read_text(
+        encoding="utf-8",
+    )
+    start = source.index('obj.type === "advisor_disabled"')
+    block = source[start:source.index("} else if", start)]
+    assert "ADVISOR_KEY" not in block
+    assert "advisorToggle.checked = false" in block
+
+
+# ─── switching the advisor on a live chat ───────────────────────────────────
+
+def test_the_installed_sdk_still_has_the_control_channel() -> None:
+    # The switch goes through the SDK's private control-request channel (it
+    # has no public verb for apply_flag_settings). An SDK release that moves
+    # it should fail here, not leave the advisor switch quietly broken.
+    import inspect
+
+    from claude_agent_sdk import ClaudeSDKClient
+    from claude_agent_sdk._internal.query import Query
+
+    assert inspect.iscoroutinefunction(Query._send_control_request)
+    params = list(inspect.signature(Query._send_control_request).parameters)
+    assert params[:2] == ["self", "request"]
+    assert "self._query = Query(" in inspect.getsource(ClaudeSDKClient)
+
+
+class _ControlClient:
+    """A live CLI as the SDK holds it, recording control requests."""
+
+    def __init__(self, fail: Exception | None = None):
+        self.requests: list[dict] = []
+        self.fail = fail
+        client = self
+
+        class _Query:
+            async def _send_control_request(self, request, timeout=60.0):
+                client.requests.append(request)
+                if client.fail is not None:
+                    raise client.fail
+                return {}
+
+        self._query = _Query()
+
+
+async def _live_chat(monkeypatch, client, *, advisor=False, slot="shared"):
+    monkeypatch.setattr(app_module, "ACTIVE_RUNS", {})
+    monkeypatch.setattr(app_module, "ACTIVE_RUNS_BY_SESSION", {})
+    monkeypatch.setattr(app_module, "_persist_event", lambda *a, **k: None)
+    monkeypatch.setattr(app_module, "_persist_run_meta", lambda *a, **k: None)
+    # No recorded refusals unless a test says so: the real cache is shared
+    # with other tests, which leave their own denials in it.
+    monkeypatch.setattr(app_module, "_denied_families", lambda slot: set())
+    run = app_module.ActiveRun("advisor-switch", owner_sub="anonymous",
+                               account_slot=slot)
+    run.provider = "claude"
+    run.model = "opus"
+    run.advisor = advisor
+    run.session_id = "advisor-session"
+    run.client = client
+    run.task = asyncio.create_task(asyncio.sleep(3600))
+    app_module.ACTIVE_RUNS[run.run_id] = run
+    app_module.ACTIVE_RUNS_BY_SESSION[run.session_id] = run
+    return run
+
+
+async def _switch(advisor: str):
+    return await app_module.api_chat_set_advisor(
+        session_id="advisor-session", advisor=advisor, user={"sub": "anonymous"},
+    )
+
+
+def _advisor_events(run) -> list[dict]:
+    return [e for e in run.events if e.get("type") == "advisor_changed"]
+
+
+async def test_switching_on_uses_the_clis_per_chat_setting(monkeypatch) -> None:
+    client = _ControlClient()
+    run = await _live_chat(monkeypatch, client)
+    try:
+        assert (await _switch("1"))["advisor"] is True
+    finally:
+        run.task.cancel()
+
+    assert client.requests == [{
+        "subtype": "apply_flag_settings",
+        "settings": {"advisorModel": app_module.ADVISOR_MODEL},
+    }]
+    assert run.advisor is True
+    assert _advisor_events(run)[-1]["advisor"] is True
+    # The old switch typed /advisor into the chat, which also rewrote the
+    # saved default in the shared settings.json for everyone.
+    assert run.user_input_queue.empty()
+
+
+async def test_switching_off_sends_an_empty_advisor(monkeypatch) -> None:
+    client = _ControlClient()
+    run = await _live_chat(monkeypatch, client, advisor=True)
+    try:
+        assert (await _switch(""))["advisor"] is False
+    finally:
+        run.task.cancel()
+
+    assert client.requests == [{
+        "subtype": "apply_flag_settings", "settings": {"advisorModel": ""},
+    }]
+    assert run.advisor is False
+    assert run.user_input_queue.empty()
+
+
+async def test_an_account_known_to_refuse_fable_cannot_switch_it_on(monkeypatch) -> None:
+    from fastapi import HTTPException
+
+    client = _ControlClient()
+    run = await _live_chat(monkeypatch, client, slot="1")
+    monkeypatch.setattr(
+        app_module, "_denied_families",
+        lambda slot: {"fable"} if slot == "1" else set(),
+    )
+    try:
+        try:
+            await _switch("1")
+            raise AssertionError("the switch should have been refused")
+        except HTTPException as exc:
+            assert exc.status_code == 409
+            assert "can't use Fable" in exc.detail
+        # Switching it off is always allowed.
+        run.advisor = True
+        assert (await _switch(""))["advisor"] is False
+    finally:
+        run.task.cancel()
+
+    assert client.requests == [{
+        "subtype": "apply_flag_settings", "settings": {"advisorModel": ""},
+    }]
+
+
+async def test_a_switch_the_cli_rejects_is_reported_not_claimed(monkeypatch) -> None:
+    from fastapi import HTTPException
+
+    client = _ControlClient(fail=RuntimeError("Unknown control request"))
+    run = await _live_chat(monkeypatch, client)
+    try:
+        try:
+            await _switch("1")
+            raise AssertionError("a failed switch must not report success")
+        except HTTPException as exc:
+            assert exc.status_code == 502
+            assert "Unknown control request" in exc.detail
+    finally:
+        run.task.cancel()
+
+    assert run.advisor is False
+    assert _advisor_events(run) == []
+
+
+async def test_an_unchanged_switch_sends_nothing(monkeypatch) -> None:
+    client = _ControlClient()
+    run = await _live_chat(monkeypatch, client, advisor=True)
+    try:
+        assert (await _switch("1"))["unchanged"] is True
+    finally:
+        run.task.cancel()
+    assert client.requests == []
+
+
+async def test_the_in_process_advisor_is_only_set_at_spawn(monkeypatch) -> None:
+    from fastapi import HTTPException
+
+    client = _ControlClient()
+    run = await _live_chat(monkeypatch, client)
+    monkeypatch.setattr(app_module, "INPROCESS_ADVISOR", True)
+    try:
+        try:
+            await _switch("1")
+            raise AssertionError("the switch should have been refused")
+        except HTTPException as exc:
+            assert exc.status_code == 409
+    finally:
+        run.task.cancel()
+    # Applying the flag would have turned on the server-side advisor that the
+    # in-process one stands in for.
+    assert client.requests == []

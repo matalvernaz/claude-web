@@ -955,10 +955,6 @@ details.diff-collapsible:not([open]) > summary.diff-header { border-bottom: 0; }
 }
 .msg.info .role { color: #d8a657; }
 .info-body { margin: 0.4rem 0 0; line-height: 1.4; }
-.msg.info.auto-fire {
-  border-style: dashed;
-  opacity: 0.85;
-}
 /* Panel review turns: the reviewers' side of the argument, set apart from
    Claude's own replies; Claude's message to the panel is dashed. */
 .msg.panel {

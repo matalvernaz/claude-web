@@ -23,7 +23,6 @@ FIRST_NOTE = {
     (660, "sine"): "done",
     (440, "sine"): "error",
     (740, "triangle"): "permission",
-    (880, "sawtooth"): "attention",
     (600, "square"): "autofire",
     (1320, "sine"): "task_done",
     (300, "sine"): "task_error",
@@ -178,7 +177,7 @@ def test_coming_back_after_a_long_absence_replays_what_was_missed_silently(ui): 
     assert page.evaluate("window.__streams[1].url").endswith("start_index=11")
 
     missed = [_tool(11), _tool(12, "Read"), _result(13),
-              {"type": "auto_fire", "_idx": 14, "events": []},
+              {"type": "unprompted_turn", "_idx": 14, "title": "Claude carried on by itself", "text": "", "events": []},
               _tool(15), _result(16)]
     page.evaluate("window.__push(1, EVENTS)".replace("EVENTS", json.dumps(missed)))
     playwright.expect(page.locator("#transcript .tool-line")).to_have_count(4)
@@ -232,7 +231,7 @@ def _send_with_suspended_audio(ui):  # noqa: F811
     state["chat_sse"] = "".join(f"data: {json.dumps(event)}\n\n" for event in [
         {"type": "run_started", "run_id": "run-2", "_idx": 0},
         _tool(1), _tool(2, "Read"), _result(3),
-        {"type": "auto_fire", "_idx": 4, "events": []},
+        {"type": "unprompted_turn", "_idx": 4, "title": "Claude carried on by itself", "text": "", "events": []},
         _tool(5), _result(6),
     ])
     page.add_init_script("""

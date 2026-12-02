@@ -533,7 +533,6 @@ their names to `CLAUDE_WEB_CHILD_ENV_SCRUB`.
 | `CLAUDE_WEB_UPLOAD_RETENTION` | `604800` (7d) | Per-run upload directories older than this are deleted. |
 | `CLAUDE_WEB_CONVERSATION_RETENTION` | `2592000` (30d) | Canonical conversation log (`conversation*` tables) older than this is pruned. Deliberately much longer than the run store: this is what a mid-chat provider switch replays. A conversation with a live run is never pruned. |
 | `CLAUDE_WEB_PERMISSION_TIMEOUT` | `900` (15m) | Pending permission requests deny themselves after this. |
-| `CLAUDE_WEB_MAX_AUTO_FIRES` | `3` | How many synth-message turns can chain off background tool notifications before the driver waits for a human. |
 
 ### Self-restart
 
@@ -602,7 +601,7 @@ Claude Code writes per-conversation transcripts to `$CLAUDE_HOME/projects/<sanit
 
 The "sanitized cwd" is the resolved absolute path with every character outside `A-Z`, `a-z`, `0-9` replaced by `-` — the rule the CLI and `claude_agent_sdk.project_key_for_directory` apply, including a hash suffix for paths over 200 characters. So `CLAUDE_PROJECT_DIR=/workspace` → `~/.claude/projects/-workspace/`, and a Windows path such as `C:\Users\me\My Project` → `C--Users-me-My-Project/`. Keys that earlier versions stored in `state.db` under their old rule (only `/`, `\` and `:` replaced) are rewritten to this form on startup.
 
-Run-level state (event log, permission requests, uploads) lives in a separate SQLite database at `$CLAUDE_WEB_STATE_DIR/state.db` so a `systemctl restart` doesn't lose an in-flight conversation. Anything in-flight at restart time (a partial tool call, a queued auto-fire) is gone, but the conversation jsonl on disk is intact.
+Run-level state (event log, permission requests, uploads) lives in a separate SQLite database at `$CLAUDE_WEB_STATE_DIR/state.db` so a `systemctl restart` doesn't lose an in-flight conversation. Anything in-flight at restart time (a partial tool call, a running background job) is gone, but the conversation jsonl on disk is intact.
 
 ## Permissions
 

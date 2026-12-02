@@ -129,6 +129,75 @@ choosing the input method, and preserves popped input for lost-input reporting
 if the app-server exits at the same time. Tests exercise both providers' driver
 paths and both composer buttons in a real browser.
 
+### Advisor switch
+
+The CLI takes its advisor from `--advisor`, or failing that from `advisorModel`
+in its merged settings. Every account home links the one shared
+`~/.claude/settings.json`, and the CLI's own `/advisor` command writes its pick
+there, so a chat started without `--advisor` used whatever any terminal or chat
+last chose (on 2026-12-02 that was `fable`, so the advisor ran with the
+checkbox off on every account entitled to Fable). The rules now:
+
+- An advisor-off Claude chat spawns with `--settings '{"advisorModel":""}'`
+  (`ADVISOR_OFF_SETTINGS`). The flag-settings layer outranks the user file and
+  `""` means no advisor; checked on CLI 2.1.334 at spawn and on resume after a
+  mid-chat change. An advisor-on chat passes `--advisor fable`, which wins over
+  that layer. Roundtable panellists spawn with the same off settings.
+- `POST /api/chat/{run_id}/advisor` changes a live chat with the CLI's
+  `apply_flag_settings` control request (`_apply_cli_flag_settings`, under
+  `client_write_lock`; the SDK has no public verb for it, so it goes through
+  `client._query._send_control_request`). It works on an idle CLI and touches
+  no file. Never fall back to sending `/advisor`: it rewrites the shared
+  default for every account and every user.
+- Turning it on is refused with a 409 when the chat's account has a recorded
+  Fable refusal (`_denied_families`). An account never seen refusing Fable
+  accepts the switch, and the CLI then runs without the advisor and says
+  nothing.
+- When the CLI refuses the advisor at spawn (usage credits not set up),
+  `_sdk_client` respawns without `--advisor` and with the off settings, so the
+  retry can't pick up the shared default. The page unticks that chat's
+  checkbox but leaves the saved preference alone, so the next new chat starts
+  with the advisor on again. Loading a chat shows its state without saving it
+  as the preference either.
+
+Tests: `tests/test_advisor.py`.
+
+### Turns the CLI starts by itself
+
+When a background job finishes, or a ScheduleWakeup fires, the CLI wakes the
+model itself, the same as in a terminal. An idle CLI starts its own turn
+(`system/init`, the model's output, `result`; its transcript row carries
+`origin.kind: "task-notification"`). A busy one folds the notice into the
+running turn as a `queued_command` attachment.
+
+Until 2026-12-02 claude-web also sent its own copy of each notification as a
+synthesized turn (`_compose_auto_fire_message`, capped by
+`CLAUDE_WEB_MAX_AUTO_FIRES`). Checked against 609 cases in the session files:
+the CLI had already delivered 590 of them, and the rest were tasks the model
+stopped itself, a subagent's tasks, or ones delivered in an earlier session
+file. So every copy was a duplicate, and the cap only ever stopped the
+duplicates: "auto-followups paused" was shown while the CLI carried on. Both
+are gone.
+
+What's left is reporting. While `between_turns` is true, the driver treats a
+message that opens a turn (`_opens_unprompted_turn`: an `init`, or the main
+model's own stream or assistant output) as the CLI starting one by itself and
+emits one `unprompted_turn` event per turn (`_announce_unprompted_turn`,
+re-armed by the turn's `ResultMessage`), carrying the summaries of the
+background jobs buffered in `pending_notifications`. The page shows a "Claude
+carried on by itself" notice and the busy state until the `result`. On an idle
+CLI, set_model, set_permission_mode, apply_flag_settings and interrupt produce
+no `init`, so they can't set it off. A reopened chat shows the CLI's wake-up
+rows as the same notice (`_cli_wake_notice`) instead of as a typed message.
+`AUTO_FIRE_MARKER` stays only so old transcripts keep hiding the retired
+synthesized turns.
+
+There is no pause: short of interrupting, claude-web can't stop the CLI
+carrying on. These turns don't pass the overage-consent gate that typed
+messages go through.
+
+Tests: `tests/test_turn_state.py`, `tests/test_wakeup_queue.py`.
+
 ### Identity passed to the spawned CLI
 
 Every CLI subprocess started by claude-web receives three identity env vars from `_identity_env_for(user)` (called by `_resolve_account_for_run`), so `SessionStart` hooks and `CLAUDE.md` personalities can address the signed-in user by name without claude-web touching the model context itself:
@@ -229,7 +298,6 @@ SQLite at `$CLAUDE_WEB_STATE_DIR/state.db` (WAL mode) holds run metadata + event
 | `CLAUDE_WEB_PERSIST_RETENTION` | 86400 | how long completed run state lives in `state.db` |
 | `CLAUDE_WEB_UPLOAD_RETENTION` | 604800 | uploaded-file retention under `$STATE_DIR/uploads/<run_id>/` |
 | `CLAUDE_WEB_PERMISSION_TIMEOUT` | 900 | seconds before an unanswered permission prompt auto-denies |
-| `CLAUDE_WEB_MAX_AUTO_FIRES` | 3 | cap on consecutive ScheduleWakeup auto-fires before requiring user input |
 | `CLAUDE_WEB_MAX_SUBSCRIBER_QUEUE` | 1000 | SSE per-subscriber queue size before backpressure kicks in |
 | `CLAUDE_WEB_MAX_MESSAGE_BYTES` | 1048576 | max bytes for a single `/api/chat` or `/api/chat/send` text body (HTTP 413 above this) |
 | `CLAUDE_WEB_LOG_LEVEL` | `INFO` | log level for the `claude-web` application logger |
@@ -525,7 +593,7 @@ All paths are env-driven: `CLAUDE_PROJECT_DIR`, `CLAUDE_WEB_PROJECT_DIRS`, `CLAU
 
 The 2026-05-18 report said a fired wakeup's sentinel (`<<autonomous-loop-dynamic>>` or `<<autonomous-loop>>`) was dispatched into the next prompt slot instead of a queued user message, leaving a "1 QUEUED" chip that never drained.
 
-That mechanism no longer exists. Raw `--input-format stream-json` against CLI 2.1.319 shows a fired wakeup is the CLI starting a turn itself, on the same `session_id`: `command_lifecycle`, `system/init`, `assistant`, `result`. No sentinel and no user echo ever reach the harness, and `app.py` contains no code that sends one (the only synthesized prompt is `_compose_auto_fire_message`, which renders buffered task notifications and carries `AUTO_FIRE_MARKER`, not a sentinel). The queued message is popped by the driver after the wakeup turn's `ResultMessage`, or delivered as steering if the user typed mid-turn.
+That mechanism no longer exists. Raw `--input-format stream-json` against CLI 2.1.319 shows a fired wakeup is the CLI starting a turn itself, on the same `session_id`: `command_lifecycle`, `system/init`, `assistant`, `result`. No sentinel and no user echo ever reach the harness, and `app.py` contains no code that sends one (claude-web synthesizes no prompts of its own since 2026-12-02; see "Turns the CLI starts by itself"). The queued message is popped by the driver after the wakeup turn's `ResultMessage`, or delivered as steering if the user typed mid-turn.
 
 Regression coverage: `tests/test_wakeup_queue.py` (message queued in the same wait round as the wakeup; message queued while the wakeup turn runs). Both pass. If the symptom ever returns, check whether a CLI upgrade changed the wire shape before looking in the run-loop.
 

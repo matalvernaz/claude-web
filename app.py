@@ -507,11 +507,6 @@ def _child_env_defaults() -> dict[str, str]:
 # keep its list (see _prepare_run_task_list).
 TASK_LIST_ID_ENV = "CLAUDE_CODE_TASK_LIST_ID"
 
-# Cap how many synth-message turns can chain off background tool notifications
-# before we stop and wait for the human. Prevents a notification-emitting tool
-# from looping the driver against the API forever.
-MAX_CONSECUTIVE_AUTO_FIRES = int(os.getenv("CLAUDE_WEB_MAX_AUTO_FIRES", "3"))
-
 MAX_TITLE_CHARS = 80
 MAX_LISTED_SESSIONS = 100
 MAX_SEARCH_RESULTS = 50
@@ -567,6 +562,18 @@ MODELS_BY_KEY: dict[str, dict] = {}
 # any of them and there is nothing to choose between. That is why the advisor
 # is a checkbox and not a second model picker.
 ADVISOR_MODEL = "fable"
+
+# What a Claude spawn passes as --settings when the checkbox is off. With no
+# --advisor flag the CLI falls back to the advisor saved in settings.json
+# (advisorModel), and every account home links one shared settings.json that
+# the CLI's own /advisor command rewrites. A spawn that said nothing therefore
+# got whatever advisor anyone last switched on, on every account that has
+# Fable, checkbox or no checkbox. The flag-settings layer outranks the saved
+# file, and an empty advisorModel reads as "none" (checked on CLI 2.1.334,
+# 2026-12-02: no advisor tool is declared; a resumed chat that had one gets
+# the CLI's own "removed" notice). The same value switches a live chat off
+# through apply_flag_settings (/api/chat/advisor).
+ADVISOR_OFF_SETTINGS = json.dumps({"advisorModel": ""})
 
 # Picker keys retired when the advisor became its own control. Each mapped to
 # one executor/advisor pair; they still arrive from a browser whose
@@ -1691,6 +1698,10 @@ def session_transcript(session_id: str, project_key: str = "") -> list[dict]:
         kind = obj.get("type")
         message = obj.get("message")
         if kind == "user" and not obj.get("isMeta"):
+            wake = _cli_wake_notice(obj)
+            if wake is not None:
+                msgs.append(wake)
+                continue
             if isinstance(message, str):
                 if _is_user_visible(message):
                     msgs.extend(_user_turn_entries(message))
@@ -2281,8 +2292,8 @@ async def _codex_question_decision(run, params: dict) -> dict:
 # /api/chat with `resume=session_id`, which the SDK uses to pick the
 # conversation back up from the underlying jsonl file. We don't try to
 # reattach to the killed CLI subprocess — anything in-flight at restart time
-# (a partial tool call, a queued auto-fire) is gone, but the conversation
-# itself is intact.
+# (a partial tool call, a running background job) is gone, but the
+# conversation itself is intact.
 
 
 _STATE_DB: Optional[sqlite3.Connection] = None
@@ -9749,20 +9760,18 @@ class ActiveRun:
         # with the run.
         self.canceled_input_ids: set[str] = set()
         self.committed_input_ids: set[str] = set()
+        # Background jobs that finished since the last turn started. The CLI
+        # itself wakes the model for each one (see _announce_unprompted_turn);
+        # these only let that announcement say which job it was.
         self.pending_notifications: list[dict] = []
-        self.notification_grace_started_at: Optional[float] = None
-        # Tool notifications that arrive between turns auto-fire a synth user
-        # message. If the synth's tool calls emit more notifications we'd
-        # auto-fire forever; this counter caps the chain.
-        self.consecutive_auto_fires: int = 0
+        # Set once the browser has been told about a turn the CLI started on
+        # its own, so the same gap between turns isn't announced twice.
+        self.unprompted_turn_announced: bool = False
         # tool_use_ids of tools the model invoked with run_in_background=True
         # (Bash) or that are inherently background (Monitor). Populated as
         # AssistantMessage(tool_use) blocks arrive; consulted when
-        # TaskNotificationMessage fires to distinguish a real background
-        # completion (worth waking the model with a synth) from a routine
-        # foreground tool completion (model already saw the tool_result
-        # inline; a synth would be redundant noise and would burn the
-        # MAX_CONSECUTIVE_AUTO_FIRES cap on no-op follow-ups).
+        # TaskNotificationMessage fires to tell a real background completion
+        # from a foreground tool's, whose result the model already has.
         self.bg_tool_use_ids: set[str] = set()
         # The CLI's live background tasks, as its last background_tasks_changed
         # listed them (see _track_background_tasks). While any are running, an
@@ -11358,7 +11367,6 @@ RUN_RETENTION_SECONDS = PERSIST_RETENTION_SECONDS
 # A run registered in ACTIVE_RUNS but never given a driver task (api_chat
 # raised between registration and create_task) is evicted once it's this old.
 _ZOMBIE_RUN_GRACE_SECONDS = 30.0
-AUTO_FIRE_GRACE_MS = 1500  # buffer late task notifications this long before auto-firing
 SESSION_IDLE_TIMEOUT_MS = 10 * 60 * 1000  # close idle conversation after 10 min
 # A quiet conversation whose CLI still has background work running (a Bash in
 # the background, an agent, a workflow) stays open past the idle timeout, since
@@ -12259,6 +12267,11 @@ async def api_session(
             # the tail-attach never replays it — without this the fresh page sits
             # on a spinner while the tool call silently times out.
             "pending_prompts": _pending_prompts_for_run(live),
+            # What the running CLI really has, as /api/chat/active reports on a
+            # reload. Without it a chat reopened from the list showed the saved
+            # choice for new chats, so a chat running with the advisor could
+            # show the box unticked.
+            "advisor": live.advisor,
         }
     routed_session = _routed_session_row(sid)
     if routed_session and routed_session["provider"] == "deepseek":
@@ -14067,35 +14080,93 @@ async def _read_uploaded_images(images: list[UploadFile]) -> tuple[list[dict], l
     return blocks, meta
 
 
+# Until 2026-12 claude-web sent its own message, starting with this marker,
+# to wake the model when a background job finished. The CLI already does that
+# itself, so every one was a duplicate (see _announce_unprompted_turn). Kept so
+# older transcripts still hide those messages instead of showing them as typed.
 AUTO_FIRE_MARKER = "<auto-injected-background-events>"
 
 
-def _compose_auto_fire_message(events: list[dict]) -> str:
-    """Render buffered task notifications into a synthetic user message.
+def _announce_unprompted_turn(run: "ActiveRun") -> None:
+    """Tell the browser the CLI has started a turn nobody sent a message for.
 
-    The model sees this and decides what to do — the same as if you had
-    typed it. Keep it terse so it doesn't crowd the agent's context.
-
-    Wrapped in AUTO_FIRE_MARKER so the JSONL replay can recognise it and
-    avoid rendering the synth as a "You" bubble (the live UI hides it via
-    the auto_fire event; the export and resumed view need this marker).
+    The CLI wakes the model itself when a background job finishes (its own
+    task notification turn, as in the terminal), and when a scheduled wake-up
+    fires. Nothing claude-web sends starts these, so without this the page
+    sat in its idle state while Claude worked: no spinner, no stop button, and
+    once claude-web's own duplicate wake-ups hit their cap, a notice saying it
+    had paused while the CLI went on regardless. ``events`` names the
+    background jobs that finished since the last turn began, if any.
     """
-    lines = [AUTO_FIRE_MARKER, "Background events from your tools (auto-injected):"]
-    for e in events:
-        kind = e.get("kind") or "event"
-        task_id = e.get("task_id") or "?"
-        bits = [f"- [{kind} task={task_id}]"]
-        if e.get("status"):
-            bits.append(f"status={e['status']}")
-        if e.get("summary"):
-            bits.append(str(e["summary"]))
-        if e.get("description"):
-            bits.append(str(e["description"]))
-        if e.get("output_file"):
-            bits.append(f"output_file={e['output_file']}")
-        lines.append(" ".join(bits))
-    lines.append("Please respond as appropriate, or stay quiet if nothing needs doing.")
-    return "\n".join(lines)
+    run.unprompted_turn_announced = True
+    events = run.pending_notifications[:]
+    run.pending_notifications = []
+    summaries = [e.get("summary") or e.get("description") or "" for e in events]
+    run.emit({
+        "type": "unprompted_turn",
+        "title": UNPROMPTED_TURN_TITLE,
+        "text": _unprompted_turn_text(summaries),
+        "events": events,
+    })
+
+
+# How the transcript heads a turn the CLI started by itself, live and reloaded.
+UNPROMPTED_TURN_TITLE = "Claude carried on by itself"
+# The CLI's own wake-up row in a session jsonl: origin.kind marks it, and its
+# text is the <task-notification> block the model was shown.
+_TASK_NOTIFICATION_ORIGIN = "task-notification"
+_TASK_SUMMARY_RE = re.compile(r"<summary>(.*?)</summary>", re.S)
+
+
+def _unprompted_turn_text(summaries: list[str]) -> str:
+    """The line under UNPROMPTED_TURN_TITLE: what finished, if known."""
+    found = [" ".join(s.split()) for s in summaries if s and s.strip()]
+    if not found:
+        return "A background job or a scheduled wake-up started this turn, not a message."
+    return " ".join(s if s.endswith(".") else s + "." for s in found)
+
+
+def _cli_wake_notice(obj: dict) -> Optional[dict]:
+    """The notice a reloaded transcript shows for the CLI's own wake-up row.
+
+    None for any other row. Those rows used to come back as messages the user
+    had typed, raw <task-notification> markup and all.
+    """
+    origin = obj.get("origin")
+    if not isinstance(origin, dict) or origin.get("kind") != _TASK_NOTIFICATION_ORIGIN:
+        return None
+    message = obj.get("message")
+    content = message.get("content") if isinstance(message, dict) else message
+    if isinstance(content, list):
+        content = "\n".join(
+            blk.get("text", "") for blk in content
+            if isinstance(blk, dict) and blk.get("type") == "text"
+        )
+    text = content if isinstance(content, str) else ""
+    return {
+        "role": "notice",
+        "title": UNPROMPTED_TURN_TITLE,
+        "text": _unprompted_turn_text(_TASK_SUMMARY_RE.findall(text)),
+    }
+
+
+def _opens_unprompted_turn(msg) -> bool:
+    """Whether ``msg``, arriving while the CLI is between turns, opens a turn.
+
+    The CLI begins every turn with a ``system/init`` message, its own included
+    (checked on 2.1.334: a background job's wake-up streams init, assistant,
+    result), and never sends one for a control request on an idle session
+    (set_model, set_permission_mode, apply_flag_settings, interrupt). The
+    main model's own output covers a CLI that might skip the init. User
+    messages don't count: the ones that arrive between turns are echoes (an
+    interrupt, a local command's output), and a subagent's messages
+    (``parent_tool_use_id``) belong to a turn that is already running.
+    """
+    if isinstance(msg, SystemMessage):
+        return msg.subtype == "init"
+    if isinstance(msg, (StreamEvent, AssistantMessage)):
+        return msg.parent_tool_use_id is None
+    return False
 
 
 # ─── Codex run driver ─────────────────────────────────────────────────────────
@@ -14829,6 +14900,10 @@ async def _sdk_client(options: ClaudeAgentOptions, run: "ActiveRun",
     options.extra_args = {
         k: v for k, v in (options.extra_args or {}).items() if k != "advisor"
     }
+    if options.settings is None:
+        # Dropping the flag alone hands the choice to the saved settings.json
+        # default (ADVISOR_OFF_SETTINGS); this chat now has no advisor at all.
+        options.settings = ADVISOR_OFF_SETTINGS
     # Drop the first attempt's stderr so a second, unrelated failure can't
     # report the consent line as its reason.
     stderr_buf.clear()
@@ -14843,7 +14918,8 @@ async def _sdk_client(options: ClaudeAgentOptions, run: "ActiveRun",
             f"Advisor {advisor} is switched off for this chat: this account "
             "has not granted usage-credit consent for it, and only an "
             "interactive session can grant that (/model fable). The chat is "
-            "running on its main model."
+            "running on its main model. New chats still start with the "
+            "advisor on."
         ),
     })
     async with ClaudeSDKClient(options=options) as client:
@@ -15249,13 +15325,10 @@ async def api_chat(
             # history that the browser already rendered. _next_idx is the
             # event index emit() will assign next, so anything ≥ that is "new".
             start_index = existing._next_idx
-            # Pending notifications get superseded by explicit user input —
-            # the user is now driving, no need to auto-fire. Reset the chain
-            # counter so the user gets a fresh budget if their reply itself
-            # triggers background work later.
+            # The user's turn carries any background results still waiting
+            # (the CLI hands them to the model inside it), so a later
+            # unprompted turn must not name them.
             existing.pending_notifications.clear()
-            existing.notification_grace_started_at = None
-            existing.consecutive_auto_fires = 0
             # The user_prompt event is emitted by the background task spawned
             # inside _inject_user_input, only after the driver confirms it
             # wrote the message to the CLI. That keeps the "you said X" line
@@ -15743,6 +15816,11 @@ async def api_chat(
         # Undocumented but verified CLI flag; reaches the CLI via extra_args
         # because the SDK has no first-class option for it yet.
         options_kwargs.setdefault("extra_args", {})["advisor"] = advisor_model
+    elif provider == "claude":
+        # No server-side advisor wanted (checkbox off, or the in-process one is
+        # standing in). Say so outright: silence lets the CLI attach the one
+        # saved in the shared settings.json (ADVISOR_OFF_SETTINGS).
+        options_kwargs["settings"] = ADVISOR_OFF_SETTINGS
     if provider == "claude" and account["slot"] != "shared":
         # This account's own .claude.json holds none of the shared MCP
         # servers; the CLI merges a second --mcp-config with the SDK's.
@@ -15806,25 +15884,6 @@ async def api_chat(
         async with run.client_write_lock:
             await _send_to_client(client, text, blocks)
 
-    def _drain_pending_for_auto_fire() -> dict:
-        events = run.pending_notifications[:]
-        run.pending_notifications = []
-        run.notification_grace_started_at = None
-        run.consecutive_auto_fires += 1
-        synth = _compose_auto_fire_message(events)
-        run.emit({"type": "auto_fire", "events": events})
-        return {"synth": synth}
-
-    def _drop_pending_capped() -> None:
-        dropped = run.pending_notifications[:]
-        run.pending_notifications = []
-        run.notification_grace_started_at = None
-        run.emit({
-            "type": "auto_fire_capped",
-            "events": dropped,
-            "limit": MAX_CONSECUTIVE_AUTO_FIRES,
-        })
-
     async def driver():
         # The CLI's stdout flows continuously: assistant text, tool calls,
         # tool results, ResultMessage at end-of-turn, AND any background
@@ -15836,8 +15895,8 @@ async def api_chat(
         # messages into our own bounded queue. The driver's main loop
         # races that queue against user input and a timeout. When a
         # background TaskNotification arrives during what used to be the
-        # idle wait, msg_queue fires, the message dispatches, and the
-        # auto-fire grace timer arms naturally.
+        # idle wait, msg_queue fires and the message dispatches; the turn the
+        # CLI then starts by itself is announced as it opens.
         #
         # Why a pump task instead of racing aiter.__anext__() directly:
         # cancelling __anext__ mid-yield can drop a message. asyncio.Queue
@@ -15938,10 +15997,9 @@ async def api_chat(
                         run.client = client
 
                     # `run.between_turns` flips to True on each ResultMessage and
-                    # back to False whenever we send something to the CLI
-                    # (user input or auto-fire synth). Auto-fire only arms
-                    # while run.between_turns — we never auto-fire while an LLM
-                    # turn is still in flight. Ordinary queued input waits;
+                    # back to False whenever we send the CLI a message, or the
+                    # model's output opens a turn the CLI started by itself
+                    # (_apply_turn_state). Ordinary queued input waits;
                     # explicit steering is delivered while the turn continues
                     # (verified on CLI 2.1.311). Both use the same write lock.
                     run.between_turns = False
@@ -15954,39 +16012,29 @@ async def api_chat(
                     last_cli_activity = time.monotonic()
 
                     while True:
-                        cap_reached = run.consecutive_auto_fires >= MAX_CONSECUTIVE_AUTO_FIRES
-
-                        # Compute the wait timeout. Four regimes:
-                        #   1. Notifications buffered + between turns + not
-                        #      capped → grace remaining (auto-fire when it
-                        #      expires).
-                        #   2. Capped notifications between turns → drop
-                        #      them once and fall through to idle timeout.
-                        #   3. Mid-turn (CLI is running a tool / monitor /
+                        # Compute the wait timeout. Three regimes:
+                        #   1. A deferred message is waiting and the CLI is
+                        #      between turns → deliver it now.
+                        #   2. Mid-turn (CLI is running a tool / monitor /
                         #      long bash) → mid-turn silence cap. We don't
                         #      apply the normal session idle timeout because
                         #      a foreground Bash that takes 20 min is silent
                         #      until it completes, and a Monitor watching a
                         #      slow process is silent by design. The cap is
                         #      a safety net for a wedged subprocess only.
-                        #   4. Between turns, nothing pending → session idle.
+                        #   3. Between turns → session idle. A background
+                        #      job finishing here needs nothing from us: the
+                        #      CLI starts the turn that handles it.
                         if run.between_turns and run._deferred_user_item is not None:
                             # A message parked on a prior round (the CLI was
                             # mid-turn) is waiting and the CLI is now between
                             # turns — pick it up immediately instead of idling up
                             # to SESSION_IDLE_TIMEOUT (10 min) before delivering.
                             timeout = 0.0
-                        elif (run.between_turns and run.pending_notifications
-                                and run.notification_grace_started_at is not None
-                                and not cap_reached):
-                            elapsed = time.monotonic() - run.notification_grace_started_at
-                            timeout = max(0.0, AUTO_FIRE_GRACE_MS / 1000 - elapsed)
                         elif not run.between_turns:
                             elapsed = time.monotonic() - last_cli_activity
                             timeout = max(0.0, MIDTURN_SILENCE_TIMEOUT_MS / 1000 - elapsed)
                         else:
-                            if (cap_reached and run.pending_notifications):
-                                _drop_pending_capped()
                             timeout = SESSION_IDLE_TIMEOUT_MS / 1000
 
                         msg_get = asyncio.create_task(msg_queue.get())
@@ -16154,6 +16202,19 @@ async def api_chat(
                             run.last_activity = time.time()
                             last_cli_activity = time.monotonic()
 
+                            # A turn opening while we think the CLI is idle
+                            # was started by the CLI itself (a background job
+                            # finished, a wake-up fired). Say so before any of
+                            # its text reaches the page.
+                            if (run.between_turns and not run.unprompted_turn_announced
+                                    and _opens_unprompted_turn(msg)):
+                                # A new turn, as when a message is delivered:
+                                # a stop click that found nothing to interrupt
+                                # must not mark this turn's result interrupted.
+                                run.interrupting = False
+                                run.expect_interrupt_echo = False
+                                _announce_unprompted_turn(run)
+
                             # Track which tool invocations are "real
                             # background" so the TaskNotificationMessage
                             # gate below can distinguish them from routine
@@ -16192,7 +16253,7 @@ async def api_chat(
                                 # durable record; these just give the
                                 # browser typing-feel. evts stays empty so
                                 # every downstream branch (between_turns,
-                                # persistence, auto-fire) is untouched.
+                                # persistence) is untouched.
                                 _handle_partial_stream_event(run, msg)
                                 evts = []
                             else:
@@ -16232,37 +16293,24 @@ async def api_chat(
                                 # /api/chat lookups can find this run.
                                 run.emit(evt)
 
-                            # Auto-fire eligibility: queue notifications for
-                            # genuinely-background tools regardless of
-                            # turn state, so a background Bash launched in
-                            # turn N that completes during turn N+1 still
-                            # has its notification preserved for the next
-                            # between-turns auto-fire window. The auto-fire
-                            # branch itself gates on run.between_turns + the
-                            # grace timer, so a mid-turn completion just
-                            # waits for the current dance to end.
-                            #
-                            # Two layered gates here:
+                            # Remember finished background jobs so the turn
+                            # the CLI starts for them can say which they were
+                            # (_announce_unprompted_turn). Two gates:
                             #   * isinstance TaskNotificationMessage — drop
                             #     TaskStarted/Progress (UI-only).
                             #   * tool_use_id in bg_tool_use_ids — drops
                             #     foreground Bash completions; their
                             #     tool_result lands inline within the same
-                            #     turn so a synth follow-up would be
-                            #     redundant noise and would burn the
-                            #     MAX_CONSECUTIVE_AUTO_FIRES cap.
+                            #     turn.
                             if isinstance(msg, TaskNotificationMessage):
                                 tid = msg.tool_use_id
                                 if tid and tid in run.bg_tool_use_ids:
                                     run.pending_notifications.append({
                                         "task_id": msg.task_id,
-                                        "kind": type(msg).__name__,
                                         "description": getattr(msg, "description", None),
                                         "summary": getattr(msg, "summary", None),
                                         "status": getattr(msg, "status", None),
-                                        "output_file": getattr(msg, "output_file", None),
                                     })
-                                    run.notification_grace_started_at = time.monotonic()
                                 else:
                                     # Either no tool_use_id (SDK-internal
                                     # task not initiated by the model) or
@@ -16331,7 +16379,6 @@ async def api_chat(
                                 # Past the recall window. A recall arriving now
                                 # finds the id here and reports already_delivered.
                                 run.committed_input_ids.add(qid)
-                            run.consecutive_auto_fires = 0
                             # A new turn is starting; drop any stale interrupt
                             # flag left by a stop click that found nothing to
                             # interrupt, so this turn's result isn't misread.
@@ -16424,32 +16471,7 @@ async def api_chat(
                             # turn as a wedged subprocess and tear the run down.
                             continue
 
-                        # Timeout fired — four sub-cases:
-                        if (run.between_turns and run.pending_notifications
-                                and not cap_reached
-                                # Never auto-fire onto pay-as-you-go credits
-                                # without consent: auto-fire is unattended so it
-                                # can't prompt. Hold (and, after grace, drop)
-                                # the notifications until the user's next gated
-                                # message instead.
-                                and not (not run.overage_consent
-                                         and _overage_should_gate(run.rate_limit_info))):
-                            # Grace period elapsed with notifications buffered:
-                            # auto-fire a synth user message.
-                            action = _drain_pending_for_auto_fire()
-                            run.interrupting = False
-                            run.expect_interrupt_echo = False
-                            async with run.client_write_lock:
-                                await client.query(action["synth"])
-                            last_cli_activity = time.monotonic()
-                            run.turn_started_at = time.monotonic()
-                            run.between_turns = False
-                            continue
-                        if run.between_turns and run.pending_notifications:
-                            _drop_pending_capped()
-                            # Don't exit yet — give the user another idle
-                            # window to send something before tearing down.
-                            continue
+                        # Timeout fired.
                         if not run.between_turns:
                             # Mid-turn silence cap fired. The subprocess is
                             # likely wedged (a Bash that's been hung for 30
@@ -16792,8 +16814,6 @@ async def api_chat_send(
     if run.provider == "claude":
         effective = _panel_take_pending(run.session_id, user.get("sub")) + effective
     run.pending_notifications.clear()
-    run.notification_grace_started_at = None
-    run.consecutive_auto_fires = 0
     # user_prompt emit is now driven by the background ack task inside
     # _inject_user_input — it only fires after the driver confirms write
     # to the CLI. Pre-ack the message was sometimes echoed to the user
@@ -17085,6 +17105,24 @@ def _live_run_or_400(session_id: str, user: dict) -> tuple["ActiveRun", Any]:
     return run, client
 
 
+async def _apply_cli_flag_settings(run: "ActiveRun", client: Any, settings: dict) -> None:
+    """Merge ``settings`` into a live CLI's flag-settings layer (--settings).
+
+    The CLI takes this as an ``apply_flag_settings`` control request. The SDK
+    sends its own control requests (set_model and the rest) through
+    ``Query._send_control_request`` but offers no public verb for this one, so
+    it goes through that same private channel. If an SDK release moves it, this
+    raises instead of pretending the change landed
+    (tests/test_advisor.py checks the installed SDK still has it).
+    """
+    query = getattr(client, "_query", None)
+    send = getattr(query, "_send_control_request", None)
+    if send is None:
+        raise RuntimeError("this claude-agent-sdk has no channel for apply_flag_settings")
+    async with run.client_write_lock:
+        await send({"subtype": "apply_flag_settings", "settings": settings})
+
+
 async def _sync_plan_model(run: "ActiveRun") -> None:
     """Align a live run's model with its plan state for split-model entries.
 
@@ -17267,22 +17305,24 @@ async def api_chat_set_advisor(
 ):
     """Attach or detach the advisor on a live conversation.
 
-    The SDK has no control verb for this — ``ClaudeSDKClient`` exposes
-    ``set_model`` and friends but nothing for the advisor — so the switch goes
-    through the CLI's own ``/advisor`` command, which has worked in headless
-    and Agent SDK sessions since CLI 2.1.260. Verified on 2.1.281: the command
-    runs as an ordinary turn costing no API tokens, and a later turn in the
-    same session really does consult the advisor with no ``--advisor`` flag at
-    spawn.
+    Goes through the CLI's ``apply_flag_settings`` control request, the
+    per-session switch the CLI's own remote clients use for ``/advisor``. It
+    changes only this CLI's flag-settings layer: the next request declares the
+    advisor tool or announces its removal (checked on CLI 2.1.334), with no
+    turn and nothing written to the transcript.
 
-    The command is injected without a ``user_prompt`` event, so the transcript
-    does not show the user typing a slash command they never typed. The CLI's
-    own one-line reply ("Advisor set to Fable 5.1") is left to render: it is
-    the record that the change landed, and suppressing it would mean reaching
-    into the driver loop to swallow a turn, which is the mechanism that wedged
-    conversations in 2026-07 and again in 2026-08.
+    It used to inject the CLI's ``/advisor`` command instead. That command also
+    saves the choice as the default in settings.json, and every account home
+    links the one shared settings.json, so each switch here changed the advisor
+    of every later chat that didn't name one, on every account and for every
+    user. The SDK has no public verb for the control request (see
+    ``_apply_cli_flag_settings``).
+
+    An account known to refuse Fable can't run the advisor: the CLI would
+    accept the switch and then quietly leave the advisor out of every request,
+    so that is refused here instead of reported as on.
     """
-    run, _client = _live_run_or_400(session_id, user)
+    run, client = _live_run_or_400(session_id, user)
     if run.provider != "claude":
         raise HTTPException(409, "the advisor is only available on Claude")
     wanted = _form_flag(advisor)
@@ -17290,18 +17330,28 @@ async def api_chat_set_advisor(
         raise HTTPException(400, "this model cannot take an advisor")
     if wanted == run.advisor:
         return {"ok": True, "advisor": run.advisor, "unchanged": True}
-    command = f"/advisor {ADVISOR_MODEL}" if wanted else "/advisor off"
-    reason = await _inject_user_input(
-        run, command, [], 0, 0, announce=False,
-    )
-    if reason == "queue_full":
-        raise HTTPException(429, "too many queued messages; try again shortly")
-    if reason is not None:
-        raise HTTPException(409, "this conversation is no longer accepting input")
-    # Optimistic: the command is queued, not yet acknowledged. A delivery
-    # failure emits its own error event (_await_delivery_quietly), and the
-    # worst case is a checkbox one turn ahead of the CLI — not a wrong spawn,
-    # because every later spawn reads the checkbox afresh.
+    if INPROCESS_ADVISOR:
+        # The in-process advisor tool is attached at spawn; switching the CLI's
+        # flag settings would turn on the server-side one this mode replaces.
+        raise HTTPException(
+            409,
+            "On this server the advisor is set when a chat starts. Start a "
+            "new chat to change it.",
+        )
+    if wanted and _normalize_family(ADVISOR_MODEL) in _denied_families(run.account_slot):
+        raise HTTPException(
+            409,
+            "This chat's account can't use Fable right now, so it can't have "
+            "the advisor. A new chat with the advisor on goes to an account "
+            "that has Fable, if one does.",
+        )
+    try:
+        await _apply_cli_flag_settings(
+            run, client, {"advisorModel": ADVISOR_MODEL if wanted else ""},
+        )
+    except Exception as exc:  # noqa: BLE001 — surface the CLI's reason verbatim
+        log.warning("advisor switch failed run=%s: %s", run.run_id, exc)
+        raise HTTPException(502, f"the CLI didn't take the change: {exc}") from exc
     run.advisor = wanted
     run.emit({"type": "advisor_changed", "advisor": wanted,
               "model": ADVISOR_MODEL if wanted else ""})
@@ -17700,13 +17750,17 @@ def _background_work_keeps_open(run: "ActiveRun") -> bool:
 def _apply_turn_state(run: "ActiveRun", msg, evts: list[dict]) -> None:
     """Advance ``run.between_turns`` for one consumed SDK message.
 
-    Task*/Init messages are out-of-band and leave turn state alone — a
-    TaskNotification arriving between turns must keep ``between_turns`` True
-    so the auto-fire grace timer can arm. Factored out of the driver loop so
-    the interrupt-echo rule is unit-testable.
+    Task*/Init messages are out-of-band and leave turn state alone: a
+    TaskNotification arriving between turns doesn't open a turn, and the init
+    that opens one is only announced (_opens_unprompted_turn), with the flip
+    left to the model's first message as before. Factored out of the driver
+    loop so the interrupt-echo rule is unit-testable.
     """
     if isinstance(msg, ResultMessage):
         run.between_turns = True
+        # A new gap between turns: the next turn the CLI starts by itself
+        # gets announced again.
+        run.unprompted_turn_announced = False
         # Drop any sub-flush-threshold partial text left over from an
         # interrupted block, so it can't be prepended to the next turn's
         # first partial frame.
@@ -17738,8 +17792,8 @@ def _apply_turn_state(run: "ActiveRun", msg, evts: list[dict]) -> None:
         # with nothing running; the driver only polls user_input_queue
         # between turns, so every queued message sat undelivered until the
         # mid-turn silence cap tore the run down 30 minutes later. Real
-        # turns are entered by the driver's own delivery/auto-fire writers,
-        # never inferred from a bare echo.
+        # turns are entered by the driver's own delivery writers or by the
+        # model's own output, never inferred from a bare echo.
         is_interrupt_echo = (
             run.expect_interrupt_echo
             and run.between_turns
