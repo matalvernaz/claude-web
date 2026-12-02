@@ -459,9 +459,10 @@ async def _live_chat(monkeypatch, client, *, advisor=False, slot="shared"):
     return run
 
 
-async def _switch(advisor: str):
+async def _switch(advisor: str, account_slot: str = ""):
     return await app_module.api_chat_set_advisor(
-        session_id="advisor-session", advisor=advisor, user={"sub": "anonymous"},
+        session_id="advisor-session", advisor=advisor, account_slot=account_slot,
+        user={"sub": "anonymous"},
     )
 
 
@@ -576,3 +577,167 @@ async def test_the_in_process_advisor_is_only_set_at_spawn(monkeypatch) -> None:
     # Applying the flag would have turned on the server-side advisor that the
     # in-process one stands in for.
     assert client.requests == []
+
+
+def _picker_resolves_as_sent(monkeypatch) -> None:
+    """Resolve the picker's slot as sent: the test user has no credential rows,
+    so the real resolver would fall back to the shared account."""
+    monkeypatch.setattr(
+        app_module, "_resolve_account_for_run",
+        lambda user, session_id=None, override_slot=None: {"slot": override_slot or "shared"},
+    )
+    monkeypatch.setattr(app_module, "_failover_settings", lambda sub: {"enabled": False})
+
+
+async def test_a_switch_after_an_account_change_waits_for_the_new_account(monkeypatch) -> None:
+    """Matt, 2026-12-02: account switches should be seamless. After a switch
+    to an account with Fable, ticking the box reached the old account's CLI,
+    which refused it, and the box flipped back off. The next message starts a
+    new CLI on the new account anyway, so the choice waits for that spawn."""
+    from fastapi import HTTPException
+
+    client = _ControlClient()
+    run = await _live_chat(monkeypatch, client, slot="cred:1")
+    run.requested_account_slot = "cred:1"
+    monkeypatch.setattr(
+        app_module, "_denied_families",
+        lambda slot: {"fable"} if slot == "cred:1" else set(),
+    )
+    _picker_resolves_as_sent(monkeypatch)
+    try:
+        answer = await _switch("1", account_slot="cred:2")
+        assert answer == {"ok": True, "advisor": True, "deferred": True}
+        assert client.requests == []
+        assert run.advisor is False
+        assert _advisor_events(run) == []
+        # With the picker still on this CLI's account the refusal stands.
+        try:
+            await _switch("1", account_slot="cred:1")
+            raise AssertionError("the switch should have been refused")
+        except HTTPException as exc:
+            assert exc.status_code == 409
+            assert exc.detail == app_module.ADVISOR_REFUSED_BY_ACCOUNT
+    finally:
+        run.task.cancel()
+
+
+async def test_a_follow_up_gives_the_cli_the_advisor_the_box_shows(monkeypatch) -> None:
+    client = _ControlClient()
+    run = await _live_chat(monkeypatch, client)
+    try:
+        await app_module._match_advisor_to_checkbox(run, True)
+        assert client.requests == [{
+            "subtype": "apply_flag_settings",
+            "settings": {"advisorModel": app_module.ADVISOR_MODEL},
+        }]
+        assert run.advisor is True
+        changed = _advisor_events(run)[-1]
+        assert changed["advisor"] is True
+        # The box already showed it, and the page is saying "Sent".
+        assert changed["quiet"] is True
+
+        await app_module._match_advisor_to_checkbox(run, False)
+        assert client.requests[-1] == {
+            "subtype": "apply_flag_settings", "settings": {"advisorModel": ""},
+        }
+        assert run.advisor is False
+
+        # Already matching: nothing goes to the CLI.
+        await app_module._match_advisor_to_checkbox(run, False)
+        assert len(client.requests) == 2
+    finally:
+        run.task.cancel()
+
+
+async def test_a_follow_up_on_an_account_that_refuses_fable_turns_the_box_off(monkeypatch) -> None:
+    """Switched to an account with Fable and back before sending: the box
+    shows the saved choice (on) but the chat stayed on an account that can't
+    have it. The box goes off with the reason, as at a refused spawn."""
+    client = _ControlClient()
+    run = await _live_chat(monkeypatch, client, slot="cred:1")
+    monkeypatch.setattr(
+        app_module, "_denied_families",
+        lambda slot: {"fable"} if slot == "cred:1" else set(),
+    )
+    try:
+        await app_module._match_advisor_to_checkbox(run, True)
+    finally:
+        run.task.cancel()
+    assert client.requests == []
+    assert run.advisor is False
+    notices = [e for e in run.events if e.get("type") == "advisor_disabled"]
+    assert [n["message"] for n in notices] == [app_module.ADVISOR_REFUSED_BY_ACCOUNT]
+
+
+async def test_a_follow_up_the_cli_wont_match_puts_the_box_back(monkeypatch) -> None:
+    client = _ControlClient(fail=RuntimeError("Unknown control request"))
+    run = await _live_chat(monkeypatch, client)
+    try:
+        await app_module._match_advisor_to_checkbox(run, True)
+    finally:
+        run.task.cancel()
+    assert run.advisor is False
+    # The box goes back to what the CLI has, out loud; the message still goes in.
+    assert _advisor_events(run)[-1]["advisor"] is False
+    assert not _advisor_events(run)[-1].get("quiet")
+
+
+async def test_a_follow_up_leaves_the_in_process_advisor_alone(monkeypatch) -> None:
+    client = _ControlClient()
+    run = await _live_chat(monkeypatch, client)
+    monkeypatch.setattr(app_module, "INPROCESS_ADVISOR", True)
+    try:
+        await app_module._match_advisor_to_checkbox(run, True)
+    finally:
+        run.task.cancel()
+    assert client.requests == []
+    assert run.advisor is False
+
+
+async def test_a_follow_up_matches_the_advisor_before_the_message_goes_in(monkeypatch) -> None:
+    """The wiring: /api/chat/send reads the box from the form and the CLI
+    has the advisor before the message is queued for it."""
+    from starlette.datastructures import FormData
+    from starlette.requests import Request
+
+    client = _ControlClient()
+    run = await _live_chat(monkeypatch, client)
+    run.between_turns = True
+    run.personality_id = app_module._resolve_personality_for_run(
+        {"sub": "anonymous"}, session_id=run.session_id)["id"]
+    _picker_resolves_as_sent(monkeypatch)
+    queued_at: list[int] = []
+    real_inject = app_module._inject_user_input
+
+    async def inject(run_, text, *args, **kwargs):
+        queued_at.append(len(client.requests))
+        return await real_inject(run_, text, *args, **kwargs)
+
+    monkeypatch.setattr(app_module, "_inject_user_input", inject)
+
+    async def send(form):
+        request = Request({"type": "http", "method": "POST", "headers": [],
+                           "path": f"/api/chat/send/{run.run_id}",
+                           "scheme": "http", "server": ("testserver", 80)})
+        request._form = FormData(form)
+        return await app_module.api_chat_send(
+            request=request, run_id=run.run_id, message="Carry on", provider="claude",
+            personality_id=None, account_slot="shared", steer=False, queue_id="",
+            user={"sub": "anonymous"},
+        )
+
+    try:
+        first = await send([("advisor", "1")])
+        assert first.status_code == 202, first.body
+        assert queued_at == [1]
+        assert client.requests == [{
+            "subtype": "apply_flag_settings",
+            "settings": {"advisorModel": app_module.ADVISOR_MODEL},
+        }]
+        assert run.advisor is True
+        # A page from before the field sends none: nothing changes.
+        assert (await send([])).status_code == 202
+        assert len(client.requests) == 1
+        assert run.advisor is True
+    finally:
+        run.task.cancel()

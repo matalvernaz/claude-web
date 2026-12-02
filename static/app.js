@@ -1256,15 +1256,21 @@
       const fd = new FormData();
       fd.append("session_id", sessionId);
       fd.append("advisor", on ? "1" : "");
+      // The picker's account: after a switch, the CLI this would reach is the
+      // old account's, and the next message replaces it anyway.
+      if (providerCapabilities().accounts && accountSelect && accountSelect.value) {
+        fd.append("account_slot", accountSelect.value);
+      }
+      const choiceWaits = () => announce(on
+        ? "Advisor on. It will be attached when this chat continues."
+        : "Advisor off.");
       try {
         const r = await fetch("/api/chat/advisor", { method: "POST", body: fd });
         if (r.status === 404) {
           // This chat's CLI has closed (idle) or never started here. Its next
           // message starts one, and that spawn reads the checkbox, so the
           // choice stands. This used to read as a failure and flip back.
-          announce(on
-            ? "Advisor on. It will be attached when this chat continues."
-            : "Advisor off.");
+          choiceWaits();
           return;
         }
         if (!r.ok) {
@@ -1272,6 +1278,11 @@
           try { detail = (await r.json()).detail || ""; } catch (_) { /* non-JSON body */ }
           throw new Error(detail || `HTTP ${r.status}`);
         }
+        // Deferred: the account changed since this chat's CLI started, so the
+        // next message starts one on the new account, and that spawn reads the
+        // checkbox. Nothing changed on the old CLI, so no event confirms it.
+        const body = await r.json().catch(() => ({}));
+        if (body && body.deferred) choiceWaits();
       } catch (e) {
         // Put the control back where the CLI actually is, or it would claim a
         // state no turn will honour. The saved choice for new chats stays
@@ -1542,6 +1553,21 @@
         if (PROVIDERS[provider]) PROVIDERS[provider].accounts = accounts;
         lastAccount = target;
         if (provider === "claude") syncDefaultModelLabel();
+        // The next message starts this chat's CLI afresh on the new account
+        // (or, if the chat stays where it is after all, gives its CLI what the
+        // box shows), so the advisor starts from the saved choice, as a new
+        // chat does. The box only differs from that choice when an account
+        // refused the advisor (the user's own toggles write it), so switching
+        // to an account with Fable brings it back, and one without drops it
+        // again with its own notice.
+        let advisorNote = "";
+        if (provider === "claude" && advisorToggle) {
+          const before = advisorToggle.checked;
+          syncAdvisorControl();
+          if (advisorToggle.checked !== before) {
+            advisorNote = advisorToggle.checked ? " Advisor on." : " Advisor off.";
+          }
+        }
         if (provider === "codex") {
           try {
             const catalog = await refreshCodexProvider(target, false, isCurrent);
@@ -1557,7 +1583,7 @@
         }
         if (!isCurrent()) return;
         const label = accountSelect.options[accountSelect.selectedIndex]?.text || target;
-        announce(`Account switched to ${label}. Takes effect on your next message.`);
+        announce(`Account switched to ${label}. Takes effect on your next message.${advisorNote}`);
       } catch (err) {
         if (!isCurrent()) return;
         accountSelect.value = lastAccount;
@@ -3270,6 +3296,11 @@
       if (providerCapabilities().accounts && accountSelect && accountSelect.value) {
         fd.append("account_slot", accountSelect.value);
       }
+      // And the advisor checkbox: the server gives the chat's CLI what it
+      // shows before the message goes in. An account switch starts the box
+      // from the saved choice, and when the chat stays on its CLI after all
+      // (switched back before sending), the two would otherwise disagree.
+      if (currentProvider() === "claude") fd.append("advisor", advisorWanted() ? "1" : "");
       fd.append("provider", currentProvider());
       if (currentProvider() === "codex") {
         const settings = entry.codexSelection || { model: modelSelect.value, effort: effortSelect.value, service_tier: codexSpeed.value };
@@ -4501,10 +4532,14 @@
     } else if (obj.type === "advisor_changed") {
       // The live CLI took the switch (this tab or another). Align the
       // checkbox and say what changed; nothing else lands in the transcript.
+      // A quiet one matched the CLI to the box a message was sent with: the
+      // box already said so, and "Sent" is what's being spoken.
       if (advisorToggle) advisorToggle.checked = !!obj.advisor;
-      announce(obj.advisor
-        ? "Advisor on. Claude can consult it from your next message."
-        : "Advisor off.");
+      if (!obj.quiet) {
+        announce(obj.advisor
+          ? "Advisor on. Claude can consult it from your next message."
+          : "Advisor off.");
+      }
       markVisibleActivity();
     } else if (obj.type === "provider_switched") {
       // The server carried this conversation into the other provider: the old

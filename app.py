@@ -16813,6 +16813,10 @@ async def api_chat_send(
     effective = _panel_prefix(run, message) + shown
     if run.provider == "claude":
         effective = _panel_take_pending(run.session_id, user.get("sub")) + effective
+        if "advisor" in form:
+            # What the checkbox said when this was sent is what the turn gets.
+            # A page from before this field sends none and changes nothing.
+            await _match_advisor_to_checkbox(run, _form_flag(str(form.get("advisor") or "")))
     run.pending_notifications.clear()
     # user_prompt emit is now driven by the background ack task inside
     # _inject_user_input — it only fires after the driver confirms write
@@ -17297,10 +17301,76 @@ async def api_chat_set_model(
     return {"ok": True, "model": model, "label": label}
 
 
+ADVISOR_REFUSED_BY_ACCOUNT = (
+    "This chat's account can't use Fable right now, so it can't have the "
+    "advisor. A new chat with the advisor on goes to an account that has "
+    "Fable, if one does."
+)
+
+
+def _next_message_respawns(run: "ActiveRun", user: dict, picked_slot: str) -> bool:
+    """Whether a follow-up sent now, with the account picker on ``picked_slot``,
+    would be turned away to ``api_chat`` and start a new CLI.
+
+    The same resolution and ranker question ``api_chat_send`` asks, so the
+    answer holds for the message the user sends next.
+    """
+    account = _resolve_account_for_run(
+        user, session_id=run.session_id, override_slot=picked_slot,
+    )
+    return _follow_up_handoff_reason(run, user, account["slot"]) is not None
+
+
+async def _match_advisor_to_checkbox(run: "ActiveRun", wanted: bool) -> None:
+    """Give a live Claude CLI the advisor the checkbox showed when a follow-up
+    was sent, before the message goes in.
+
+    The checkbox is the user's last word, as it is at a spawn, but it can
+    differ from the CLI without a switch ever reaching it: an account switch
+    starts the box from the saved choice (the next message usually respawns
+    the chat there), and when the chat stays on its CLI after all, because the
+    user switched back before sending or the ranker kept it where it was, the
+    message would go to a CLI whose advisor the box doesn't show.
+
+    Never fails the send. An account known to refuse Fable gets the box turned
+    off with a notice, as a refused spawn does; a CLI that won't take the
+    change gets the box put back to what the CLI has. The in-process advisor
+    is fixed at spawn, so it is left alone.
+    """
+    wanted = wanted and model_supports_advisor(run.model or "")
+    client = run.client
+    if wanted == run.advisor or INPROCESS_ADVISOR or client is None:
+        return
+    if wanted and _normalize_family(ADVISOR_MODEL) in _denied_families(run.account_slot):
+        run.emit({
+            "type": "advisor_disabled",
+            "advisor": ADVISOR_MODEL,
+            "message": ADVISOR_REFUSED_BY_ACCOUNT,
+        })
+        return
+    try:
+        await _apply_cli_flag_settings(
+            run, client, {"advisorModel": ADVISOR_MODEL if wanted else ""},
+        )
+    except Exception as exc:  # noqa: BLE001 — the message still goes in
+        log.warning("advisor sync before a follow-up failed run=%s: %s",
+                    run.run_id, exc)
+        run.emit({"type": "advisor_changed", "advisor": run.advisor,
+                  "model": ADVISOR_MODEL if run.advisor else ""})
+        return
+    run.advisor = wanted
+    # Quiet: the box already showed this, and the page is saying "Sent".
+    run.emit({"type": "advisor_changed", "advisor": wanted,
+              "model": ADVISOR_MODEL if wanted else "", "quiet": True})
+    log.info("advisor %s run=%s to match the checkbox sent with a follow-up",
+             "on" if wanted else "off", run.run_id)
+
+
 @app.post("/api/chat/advisor")
 async def api_chat_set_advisor(
     session_id: str = Form(...),
     advisor: str = Form(default=""),
+    account_slot: str = Form(default=""),
     user: dict = Depends(auth.require_user),
 ):
     """Attach or detach the advisor on a live conversation.
@@ -17321,6 +17391,12 @@ async def api_chat_set_advisor(
     An account known to refuse Fable can't run the advisor: the CLI would
     accept the switch and then quietly leave the advisor out of every request,
     so that is refused here instead of reported as on.
+
+    ``account_slot`` is the account picker's value. When the picker has moved
+    since this CLI started and the chat's next message will start a new CLI
+    there, the switch is left to that spawn, which reads the checkbox: this
+    CLI is on its way out, and its account may refuse what the new one allows.
+    The answer then carries ``deferred``.
     """
     run, client = _live_run_or_400(session_id, user)
     if run.provider != "claude":
@@ -17328,6 +17404,8 @@ async def api_chat_set_advisor(
     wanted = _form_flag(advisor)
     if wanted and not model_supports_advisor(run.model or ""):
         raise HTTPException(400, "this model cannot take an advisor")
+    if account_slot and _next_message_respawns(run, user, account_slot):
+        return {"ok": True, "advisor": wanted, "deferred": True}
     if wanted == run.advisor:
         return {"ok": True, "advisor": run.advisor, "unchanged": True}
     if INPROCESS_ADVISOR:
@@ -17339,12 +17417,7 @@ async def api_chat_set_advisor(
             "new chat to change it.",
         )
     if wanted and _normalize_family(ADVISOR_MODEL) in _denied_families(run.account_slot):
-        raise HTTPException(
-            409,
-            "This chat's account can't use Fable right now, so it can't have "
-            "the advisor. A new chat with the advisor on goes to an account "
-            "that has Fable, if one does.",
-        )
+        raise HTTPException(409, ADVISOR_REFUSED_BY_ACCOUNT)
     try:
         await _apply_cli_flag_settings(
             run, client, {"advisorModel": ADVISOR_MODEL if wanted else ""},

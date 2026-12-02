@@ -110,6 +110,8 @@ def ui(browser):
             elif path == "/api/chat":
                 request_route.fulfill(content_type="text/event-stream",
                                       body=state.get("chat_sse", 'data: {"type":"result"}\n\n'))
+            elif path == "/api/chat/advisor" and "advisor_reply" in state:
+                request_route.fulfill(json=state["advisor_reply"])
             else:
                 request_route.fulfill(json={})
         elif path == "/":
@@ -1147,6 +1149,216 @@ def test_a_reopened_running_chat_shows_its_own_advisor(ui, saved, running):
         playwright.expect(box).to_be_checked()
     else:
         playwright.expect(box).not_to_be_checked()
+
+
+def _advisor_accounts(state):
+    """Claude with an advisor-capable model and a second account, Alex."""
+    model = {"key": "claude-test", "label": "Claude", "efforts": ["low", "high"],
+             "advisor_ok": True}
+    state["claude_models"] = [model]
+    state["providers"]["providers"][0].update(
+        models=[model], capabilities={**CLOUD_CAPS, "advisor": True},
+        accounts={"active": "shared", "shared_label": "Shared",
+                  "credentials": [{"id": 1, "label": "Alex", "configured": True}]},
+    )
+
+
+_SPOKEN = """
+  window.__spoken = [];
+  document.addEventListener('DOMContentLoaded', () => {
+    const el = document.getElementById('status-announcer');
+    new MutationObserver(() => window.__spoken.push(el.textContent.trim()))
+      .observe(el, {childList: true, characterData: true, subtree: true});
+  });
+"""
+
+
+def test_switching_accounts_brings_back_an_advisor_the_last_account_refused(ui):
+    """Matt, 2026-12-02: account switches should be seamless. An account
+    without Fable turns the advisor off for the chat; switching to one that
+    has Fable must bring it back, not leave the chat without it."""
+    page, state = ui
+    _advisor_accounts(state)
+    state["chat_sse"] = "".join(f"data: {json.dumps(event)}\n\n" for event in [
+        {"type": "run_started", "run_id": "run-2", "_idx": 0},
+        {"type": "advisor_disabled", "_idx": 1, "advisor": "fable",
+         "message": "Advisor fable is switched off for this chat."},
+        {"type": "result", "_idx": 2, "subtype": "success", "result": "Done."},
+    ])
+    page.add_init_script(
+        "localStorage.setItem('claude-web.provider', 'claude');"
+        "localStorage.setItem('claude-web.advisor', '1');" + _SPOKEN
+    )
+    page.goto("http://local-ui.test/")
+    box = page.locator("#advisor-toggle")
+    playwright.expect(box).to_be_checked()
+    page.locator("#prompt").fill("Go")
+    with page.expect_response("**/api/chat"):
+        page.locator("#send").click()
+    playwright.expect(box).not_to_be_checked()
+    assert page.evaluate("localStorage.getItem('claude-web.advisor')") == "1"
+
+    page.locator("#account-select").select_option("cred:1")
+    page.locator("#account-select").press("Enter")
+    playwright.expect(box).to_be_checked()
+    page.wait_for_function(
+        "window.__spoken.some(t => t.includes('Account switched') && t.endsWith('Advisor on.'))")
+
+    # The next message reaches the server as a fresh start on Alex, and it
+    # asks for the advisor again.
+    state["conflict"] = "account_changed"
+    page.locator("#prompt").fill("Carry on")
+    with page.expect_response(lambda r: r.url.endswith("/api/chat") and r.request.method == "POST"):
+        page.locator("#send").click()
+    fresh = [fields for path, fields in state["posts"] if path == "/api/chat"][-1]
+    assert fresh.get("message") == "Carry on"
+    assert fresh.get("advisor") == "1"
+    assert fresh.get("account_slot") == "cred:1"
+
+
+def test_switching_accounts_follows_a_saved_choice_of_no_advisor(ui):
+    """The case Matt hit: the box is off, so a switch to an account with Fable
+    must not turn the advisor on. Here the chat had one from elsewhere."""
+    page, state = ui
+    _advisor_accounts(state)
+    state["session"] = {
+        "provider": "claude", "model": "claude-test",
+        "messages": [{"role": "user", "text": "Fix the build"}],
+        "live_run": {"run_id": "run-1", "active": True, "between_turns": True,
+                     "next_idx": 3, "advisor": True},
+    }
+    page.add_init_script(
+        "localStorage.setItem('claude-web.provider', 'claude');"
+        "localStorage.setItem('claude-web.advisor', '');" + _SPOKEN
+    )
+    page.goto("http://local-ui.test/?session=saved")
+    box = page.locator("#advisor-toggle")
+    playwright.expect(box).to_be_checked()
+    page.locator("#account-select").select_option("cred:1")
+    page.locator("#account-select").press("Enter")
+    playwright.expect(box).not_to_be_checked()
+    page.wait_for_function(
+        "window.__spoken.some(t => t.includes('Account switched') && t.endsWith('Advisor off.'))")
+
+
+def test_switching_accounts_says_nothing_about_an_unchanged_advisor(ui):
+    page, state = ui
+    _advisor_accounts(state)
+    page.add_init_script(
+        "localStorage.setItem('claude-web.provider', 'claude');"
+        "localStorage.setItem('claude-web.advisor', '');" + _SPOKEN
+    )
+    page.goto("http://local-ui.test/")
+    page.locator("#account-select").select_option("cred:1")
+    page.locator("#account-select").press("Enter")
+    page.wait_for_function("window.__spoken.some(t => t.includes('Account switched'))")
+    spoken = [t for t in page.evaluate("window.__spoken") if "Account switched" in t]
+    assert spoken[-1].endswith("Takes effect on your next message.")
+    playwright.expect(page.locator("#advisor-toggle")).not_to_be_checked()
+
+
+# Keeps run-1's stream open; window.__emit(event) sends an event down it.
+_OPEN_STREAM = """(() => {
+  const original = window.fetch;
+  window.fetch = (url, options) => String(url).includes('/api/chat/stream/run-1')
+    ? Promise.resolve(new Response(new ReadableStream({start(stream) {
+        window.__emit = (event) => stream.enqueue(
+          new TextEncoder().encode('data: ' + JSON.stringify(event) + '\\n\\n'));
+      }}), {headers: {'Content-Type': 'text/event-stream'}}))
+    : original(url, options);
+})();"""
+
+
+def _idle_live_chat(state, advisor):
+    state["session"] = {
+        "provider": "claude", "model": "claude-test",
+        "messages": [{"role": "user", "text": "Fix the build"}],
+        "live_run": {"run_id": "run-1", "active": True, "between_turns": True,
+                     "next_idx": 3, "advisor": advisor},
+    }
+
+
+def test_ticking_the_advisor_after_an_account_switch_waits_for_the_new_account(ui):
+    """Ticked between a switch and the next message, the box used to reach the
+    old account's CLI, whose refusal flipped it back off although the new
+    account has Fable. The server now leaves it to the new account's spawn."""
+    page, state = ui
+    _advisor_accounts(state)
+    _idle_live_chat(state, advisor=False)
+    state["advisor_reply"] = {"ok": True, "advisor": True, "deferred": True}
+    page.add_init_script(
+        "localStorage.setItem('claude-web.provider', 'claude');"
+        "localStorage.setItem('claude-web.advisor', '');" + _SPOKEN + _OPEN_STREAM
+    )
+    page.goto("http://local-ui.test/?session=saved")
+    box = page.locator("#advisor-toggle")
+    playwright.expect(box).not_to_be_checked()
+    page.locator("#account-select").select_option("cred:1")
+    page.locator("#account-select").press("Enter")
+    page.wait_for_function("window.__spoken.some(t => t.includes('Account switched'))")
+    with page.expect_response("**/api/chat/advisor"):
+        box.check()
+    asked = [fields for path, fields in state["posts"] if path == "/api/chat/advisor"][-1]
+    assert asked.get("advisor") == "1"
+    assert asked.get("account_slot") == "cred:1"
+    page.wait_for_function(
+        "window.__spoken.includes('Advisor on. It will be attached when this chat continues.')")
+    playwright.expect(box).to_be_checked()
+
+    # The next message carries the box; the server turns it away to a fresh
+    # start on Alex, which asks for the advisor.
+    state["conflict"] = "account_changed"
+    page.locator("#prompt").fill("Carry on")
+    with page.expect_response(lambda r: r.url.endswith("/api/chat") and r.request.method == "POST"):
+        page.locator("#send").click()
+    follow_up = [fields for path, fields in state["posts"] if path == "/api/chat/send/run-1"][-1]
+    assert follow_up.get("advisor") == "1"
+    assert follow_up.get("account_slot") == "cred:1"
+    fresh = [fields for path, fields in state["posts"] if path == "/api/chat"][-1]
+    assert fresh.get("advisor") == "1"
+    assert fresh.get("account_slot") == "cred:1"
+
+
+def test_a_follow_up_after_switching_back_carries_the_box(ui):
+    """Switched to Alex and back before sending: the chat stays on its CLI,
+    so the message has to carry what the box shows for the server to match
+    the CLI to it."""
+    page, state = ui
+    _advisor_accounts(state)
+    _idle_live_chat(state, advisor=False)
+    state["send_ok"] = True
+    page.add_init_script(
+        "localStorage.setItem('claude-web.provider', 'claude');"
+        "localStorage.setItem('claude-web.advisor', '1');" + _SPOKEN + _OPEN_STREAM
+    )
+    page.goto("http://local-ui.test/?session=saved")
+    box = page.locator("#advisor-toggle")
+    playwright.expect(box).not_to_be_checked()
+    page.locator("#account-select").select_option("cred:1")
+    page.locator("#account-select").press("Enter")
+    playwright.expect(box).to_be_checked()
+    page.locator("#account-select").select_option("shared")
+    page.locator("#account-select").press("Enter")
+    page.wait_for_function(
+        "window.__spoken.filter(t => t.includes('Account switched')).length === 2")
+    spoken = [t for t in page.evaluate("window.__spoken") if "Account switched" in t]
+    assert spoken[-1].endswith("Takes effect on your next message.")
+    playwright.expect(box).to_be_checked()
+    page.locator("#prompt").fill("Carry on")
+    with page.expect_response("**/api/chat/send/run-1"):
+        page.locator("#send").click()
+    follow_up = [fields for path, fields in state["posts"] if path == "/api/chat/send/run-1"][-1]
+    assert follow_up.get("advisor") == "1"
+    assert follow_up.get("account_slot") == "shared"
+
+    # The server matched the CLI to the box; that says nothing over "Sent".
+    # The page speaks in order, with a pause after each message, so a
+    # switch made after it marks the point by which it would have been heard.
+    page.evaluate("window.__emit({type: 'advisor_changed', advisor: true, model: 'fable',"
+                  " quiet: true, _idx: 3})")
+    page.evaluate("window.__emit({type: 'advisor_changed', advisor: false, model: '', _idx: 4})")
+    page.wait_for_function("window.__spoken.includes('Advisor off.')")
+    assert not any(t.startswith("Advisor on") for t in page.evaluate("window.__spoken"))
 
 
 def test_context_meter_takes_the_window_from_the_turn(ui):
