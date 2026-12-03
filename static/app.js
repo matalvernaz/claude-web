@@ -3152,25 +3152,12 @@
       announce("Queue is full. Your message is still in the text box.");
       return;
     }
-    const entry = { text, images: pendingImages.slice(), files: pendingFiles.slice(), queue_id: newQueueId(), originRunId: currentRunId, steer: isStreaming && !queueOnly };
-    if (currentProvider() === "codex") entry.codexSelection = { model: modelSelect.value, effort: effortSelect.value, service_tier: codexSpeed.value };
+    const entry = messageEntry(text, isStreaming && !queueOnly);
     promptEl.value = "";
     clearAttachments();
     if (forkNextSend) {
-      // /fork armed this send: it must go through /api/chat as a fresh
-      // spawn (sibling run, new session id), never into the live run.
-      forkNextSend = false;
-      entry.fork = true;
-      // Forking is an explicit new-session branch — the old run's queued
-      // entries must NOT follow onto the fork's run.
-      queueRebindFromRunId = null;
-      if (currentAbort) { try { currentAbort.abort(); } catch (_) {} }
-      currentAbort = null;
-      currentRunId = null;
-      safeRemove(sessionStorage, RUN_KEY);
-      setStreaming(false);
-      await sendOne(entry);
-      await drainQueue();
+      // A bare /fork armed this send.
+      await sendFork(entry);
       return;
     }
     if (isStreaming) {
@@ -3493,6 +3480,31 @@
       if (res.mode !== "codex_selection_unavailable") entry.originRunId = currentRunId;
       renderQueue();
     }
+  }
+
+  // A message as the composer sends it, with whatever is attached in the box.
+  function messageEntry(text, steer) {
+    const entry = { text, images: pendingImages.slice(), files: pendingFiles.slice(), queue_id: newQueueId(), originRunId: currentRunId, steer };
+    if (currentProvider() === "codex") entry.codexSelection = { model: modelSelect.value, effort: effortSelect.value, service_tier: codexSpeed.value };
+    return entry;
+  }
+
+  // Send `entry` as the first message of a branch. It goes through /api/chat
+  // as a fresh spawn (sibling run, new session id), never into the live run.
+  async function sendFork(entry) {
+    forkNextSend = false;
+    entry.fork = true;
+    // Forking is an explicit new-session branch — the old run's queued
+    // entries must NOT follow onto the fork's run.
+    queueRebindFromRunId = null;
+    if (currentAbort) { try { currentAbort.abort(); } catch (_) {} }
+    currentAbort = null;
+    currentRunId = null;
+    safeRemove(sessionStorage, RUN_KEY);
+    setStreaming(false);
+    announce("Branching this chat. The original stays as it was.");
+    await sendOne(entry);
+    await drainQueue();
   }
 
   async function sendOne(entry, retrySelection = null) {
@@ -7675,7 +7687,7 @@
     help: { description: "Show what slash commands work in claude-web", run: () => showSlashHelp() },
     model: { description: "Switch model: /model <id> (e.g. /model claude-sonnet-4-6)", run: (arg) => switchModel(arg) },
     effort: { description: "Set a supported model effort level: /effort <level> (no arg = default)", run: (arg) => switchEffort(arg) },
-    fork: { description: "Branch this chat into a new session: /fork [first message] — the original stays intact", run: (arg) => forkChat(arg) },
+    fork: { description: "Branch this chat into a new session: /fork [first message] — the original stays intact", takesMessage: true, run: (arg) => forkChat(arg) },
     rewind: { description: "Undo file changes: /rewind [n] — restore files to before your nth-last message (default 1)", run: (arg) => rewindFiles(arg) },
   };
 
@@ -7753,14 +7765,21 @@
       announce("Nothing to fork yet — this chat has no session.");
       return;
     }
-    forkNextSend = true;
     const text = (arg || "").trim();
-    if (text) {
-      promptEl.value = text;
-      form.requestSubmit();
-    } else {
+    if (!text) {
+      forkNextSend = true;
       announce("Fork armed: the next message starts a branched chat. This session stays intact.");
+      return;
     }
+    // Send the first message from here. Handing it back to the form with
+    // requestSubmit() sent nothing: this runs inside the form's own submit
+    // event, and browsers ignore a submit requested while one is being
+    // dispatched, so the box was cleared and the fork stayed armed for
+    // whatever came next. Not awaited: the caller clears the box as soon as
+    // the command returns, and the branch's turn can run for minutes.
+    sendFork(messageEntry(text, false)).catch((err) => {
+      renderErrorBlock(`/fork failed: ${err.message || err}`);
+    });
   }
 
   function switchEffort(arg) {
@@ -7786,12 +7805,16 @@
 
   async function handleClientSlashCommand(text) {
     // Parse "/word [arg ...]". Returns true if we handled it locally.
-    const m = /^\/([a-zA-Z0-9_-]+)(?:\s+(.*))?$/.exec(text.trim());
+    const m = /^\/([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/.exec(text.trim());
     if (!m) return false;
     const name = m[1].toLowerCase();
     const arg = m[2] || "";
     const def = CLIENT_SLASH_COMMANDS[name];
     if (!def) return false;
+    // Only a command whose argument is a message takes one over several
+    // lines. For the rest, text that runs on past the first line still goes
+    // to the model as an ordinary message, as it always has.
+    if (arg.includes("\n") && !def.takesMessage) return false;
     try {
       await def.run(arg);
     } catch (err) {
